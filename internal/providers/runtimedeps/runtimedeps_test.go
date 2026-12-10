@@ -22,7 +22,9 @@ func sha256Hex(b []byte) string {
 func TestRuntimeDepsManifestVerifiedBlobsAndDigestCheck(t *testing.T) {
 	npmTarball := []byte("fake-codex-tarball-bytes")
 	caskDMG := []byte("fake-cask-dmg-binary")
+	caskSHA := sha256Hex(caskDMG)
 	ghZip := []byte("fake-gh-macos-arm64-zip")
+	ghSHA := sha256Hex(ghZip)
 	badBlob := []byte("tampered-upstream-binary")
 
 	var upstreamURL string
@@ -34,18 +36,19 @@ func TestRuntimeDepsManifestVerifiedBlobsAndDigestCheck(t *testing.T) {
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"version": "1.3.0",
 				"dist": map[string]any{
-					"tarball": upstreamURL + "/npm/tarballs/acme-cli-1.3.0.tgz",
+					"tarball": upstreamURL + "/npm/@acme/cli/-/cli-1.3.0.tgz",
+					"shasum":  "deadbeef",
 				},
 			})
 		case "/npm/@acme/cli/1.3.0":
 			_ = json.NewEncoder(w).Encode(map[string]any{"name": "@acme/cli", "version": "1.3.0"})
-		case "/npm/tarballs/acme-cli-1.3.0.tgz":
+		case "/npm/@acme/cli/-/cli-1.3.0.tgz":
 			_, _ = w.Write(npmTarball)
 		case "/brew/acme-studio.json":
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"version": "2.1.0",
 				"url":     upstreamURL + "/blobs/AcmeStudio-2.1.0-arm64.dmg",
-				"sha256":  sha256Hex(caskDMG),
+				"sha256":  caskSHA,
 			})
 		case "/blobs/AcmeStudio-2.1.0-arm64.dmg":
 			if tamperCask {
@@ -60,7 +63,7 @@ func TestRuntimeDepsManifestVerifiedBlobsAndDigestCheck(t *testing.T) {
 					{
 						"name":                 "gh_2.63.0_macOS_arm64.zip",
 						"browser_download_url": upstreamURL + "/downloads/gh_2.63.0_macOS_arm64.zip",
-						"digest":               "sha256:" + sha256Hex(ghZip),
+						"digest":               "sha256:" + ghSHA,
 					},
 				},
 			})
@@ -87,7 +90,7 @@ func TestRuntimeDepsManifestVerifiedBlobsAndDigestCheck(t *testing.T) {
 				BrewCaskAPIBase: up.URL + "/brew",
 				CodexNPMPackage: "@acme/cli",
 				CaskName:        "acme-studio",
-				EnabledTools:    []string{"codex", "agy", "gh"},
+				EnabledTools:    []string{"gh"},
 			},
 		},
 	}
@@ -119,32 +122,34 @@ func TestRuntimeDepsManifestVerifiedBlobsAndDigestCheck(t *testing.T) {
 	if err := json.Unmarshal(rec1.Body.Bytes(), &mf); err != nil {
 		t.Fatalf("decode manifest failed: %v", err)
 	}
-	if len(mf.Tools) != 3 {
-		t.Fatalf("expected 3 tools (codex, agy, gh), got %d", len(mf.Tools))
+	if mf.Schema != "opl_runtime_deps_mirror_manifest.v1" || mf.CodexCLI == nil || mf.AgyCLI == nil || mf.Tools["gh"] == nil {
+		t.Fatalf("unexpected runtime_deps manifest payload: %+v", mf)
 	}
 
 	// 2. Unverified arbitrary path must be rejected (404)
-	reqUnverified := httptest.NewRequest(http.MethodGet, "/runtime-deps/tools/evil/darwin-arm64/1.0.0/evil.zip", nil)
+	reqUnverified := httptest.NewRequest(http.MethodGet, "/runtime-deps/tools/gh/darwin-arm64/0000000000000000000000000000000000000000000000000000000000000000/evil.zip", nil)
 	recUnverified := httptest.NewRecorder()
-	prov.ServeRoute(st, recUnverified, reqUnverified, cr, "tools/evil/darwin-arm64/1.0.0/evil.zip")
+	prov.ServeRoute(st, recUnverified, reqUnverified, cr, "tools/gh/darwin-arm64/0000000000000000000000000000000000000000000000000000000000000000/evil.zip")
 	if recUnverified.Code != http.StatusNotFound {
-		t.Fatalf("expected 404 for unverified asset, got %d", recUnverified.Code)
+		t.Fatalf("expected 404 for unverified tool digest, got %d", recUnverified.Code)
 	}
 
 	// 3. Verified gh binary succeeds with SHA-256 verification
-	reqGH := httptest.NewRequest(http.MethodGet, "/runtime-deps/tools/gh/darwin-arm64/2.63.0/gh_2.63.0_macOS_arm64.zip", nil)
+	ghRel := "tools/gh/darwin-arm64/" + ghSHA + "/gh_2.63.0_macOS_arm64.zip"
+	reqGH := httptest.NewRequest(http.MethodGet, "/runtime-deps/"+ghRel, nil)
 	recGH := httptest.NewRecorder()
-	prov.ServeRoute(st, recGH, reqGH, cr, "tools/gh/darwin-arm64/2.63.0/gh_2.63.0_macOS_arm64.zip")
+	prov.ServeRoute(st, recGH, reqGH, cr, ghRel)
 	if recGH.Code != http.StatusOK || recGH.Body.String() != string(ghZip) {
 		t.Fatalf("verified gh download failed: code=%d body=%q", recGH.Code, recGH.Body.String())
 	}
 
 	// 4. Tampered upstream payload must NOT be committed to disk cache when SHA-256 fails
 	tamperCask = true
-	reqTampered := httptest.NewRequest(http.MethodGet, "/runtime-deps/agy/blobs/2.1.0/AcmeStudio-2.1.0-arm64.dmg", nil)
+	agyRel := "agy/darwin-arm64/" + caskSHA + "/AcmeStudio-2.1.0-arm64.dmg"
+	reqTampered := httptest.NewRequest(http.MethodGet, "/runtime-deps/"+agyRel, nil)
 	recTampered := httptest.NewRecorder()
-	prov.ServeRoute(st, recTampered, reqTampered, cr, "agy/blobs/2.1.0/AcmeStudio-2.1.0-arm64.dmg")
-	if _, _, fresh, _ := st.ReadFreshOrStale("runtime-deps/agy/blobs/2.1.0/AcmeStudio-2.1.0-arm64.dmg"); fresh {
+	prov.ServeRoute(st, recTampered, reqTampered, cr, agyRel)
+	if _, _, fresh, _ := st.ReadFreshOrStale("runtime-deps/agy/blobs/" + caskSHA + "/AcmeStudio-2.1.0-arm64.dmg"); fresh {
 		t.Fatal("tampered blob with SHA-256 mismatch must never be committed to disk cache")
 	}
 

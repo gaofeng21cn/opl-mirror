@@ -2,11 +2,13 @@ package prewarm
 
 import (
 	"context"
+	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -16,7 +18,6 @@ import (
 
 	"opl-mirror/internal/cache"
 	"opl-mirror/internal/config"
-	"opl-mirror/internal/guardrails"
 	"opl-mirror/internal/providers"
 	"opl-mirror/internal/router"
 	"opl-mirror/internal/telemetry"
@@ -353,11 +354,13 @@ func (c *Coordinator) warmSinglePath(ctx context.Context, cc *config.CompiledCon
 
 func (c *Coordinator) executeCycle(parentCtx context.Context, source string, forceMutable bool) error {
 	start := time.Now()
-	ctx, cancel := context.WithTimeout(parentCtx, 15*time.Minute)
+	ctx, cancel := context.WithTimeout(parentCtx, 25*time.Minute)
 	defer cancel()
 	if c.opts.UpstreamClient != nil {
 		ctx = c.store.WithUpstreamClient(ctx, c.opts.UpstreamClient)
 	}
+
+	c.store.RecountFromIndexOrDisk()
 
 	cc := c.store.CurrentConfig()
 	workers := c.effectiveWorkers(cc)
@@ -406,6 +409,8 @@ func (c *Coordinator) executeCycle(parentCtx context.Context, source string, for
 		}
 	}
 
+	c.store.RecountFromIndexOrDisk()
+
 	durMs := time.Since(start).Milliseconds()
 	c.mu.Lock()
 	c.runsTotal++
@@ -447,19 +452,38 @@ func (c *Coordinator) accumulateOutcome(st *cycleStats, out targetOutcome) {
 	}
 }
 
+func isDirectLoopbackRequest(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
+	for _, hdr := range []string{"X-Forwarded-For", "X-Real-IP", "CF-Connecting-IP", "Forwarded"} {
+		if strings.TrimSpace(r.Header.Get(hdr)) != "" {
+			return false
+		}
+	}
+	host := strings.TrimSpace(r.RemoteAddr)
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	ip := net.ParseIP(strings.Trim(host, "[]"))
+	return ip != nil && ip.IsLoopback()
+}
+
 func (c *Coordinator) isAuthorizedWebhook(r *http.Request) bool {
 	tok := strings.TrimSpace(c.opts.Token)
 	if tok != "" {
 		auth := strings.TrimSpace(r.Header.Get("Authorization"))
-		const prefix = "Bearer "
-		if !strings.HasPrefix(auth, prefix) {
-			return false
+		if len(auth) > 7 && strings.EqualFold(auth[:7], "Bearer ") {
+			got := strings.TrimSpace(auth[7:])
+			gotSum := sha256.Sum256([]byte(got))
+			expSum := sha256.Sum256([]byte(tok))
+			if subtle.ConstantTimeCompare(gotSum[:], expSum[:]) == 1 {
+				return true
+			}
 		}
-		got := strings.TrimSpace(strings.TrimPrefix(auth, prefix))
-		return len(got) == len(tok) && subtle.ConstantTimeCompare([]byte(got), []byte(tok)) == 1
+		return isDirectLoopbackRequest(r)
 	}
-	clientIP := guardrails.ClientIPFromRequest(r)
-	return config.IsLoopbackHostname(clientIP)
+	return isDirectLoopbackRequest(r)
 }
 
 func (c *Coordinator) HandleWebhook(w http.ResponseWriter, r *http.Request) {
@@ -468,31 +492,63 @@ func (c *Coordinator) HandleWebhook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !c.isAuthorizedWebhook(r) {
-		providers.WriteJSONError(w, http.StatusUnauthorized, "unauthorized", "valid Bearer token or loopback origin required")
+		providers.WriteJSONError(w, http.StatusUnauthorized, "unauthorized", "valid Bearer token or direct loopback origin required")
 		return
 	}
 	var payload struct {
 		Source string `json:"source"`
 		Repo   string `json:"repo"`
+		Tag    string `json:"tag"`
 	}
-	_ = json.NewDecoder(http.MaxBytesReader(w, r.Body, 16*1024)).Decode(&payload)
-	source := strings.TrimSpace(payload.Source)
-	if source == "" && strings.TrimSpace(payload.Repo) != "" {
-		source = "webhook:" + strings.TrimSpace(payload.Repo)
+	if r.Body != nil {
+		_ = json.NewDecoder(http.MaxBytesReader(w, r.Body, 16*1024)).Decode(&payload)
 	}
-	if source == "" {
-		source = "webhook"
+	q := r.URL.Query()
+	src := strings.TrimSpace(q.Get("source"))
+	if src == "" {
+		src = strings.TrimSpace(payload.Source)
 	}
-	queued, active, runsTotal := c.EnqueueAsync(source)
+	if src == "" && strings.TrimSpace(payload.Repo) != "" {
+		src = "webhook:" + strings.TrimSpace(payload.Repo)
+	}
+	tag := strings.TrimSpace(q.Get("tag"))
+	if tag == "" {
+		tag = strings.TrimSpace(payload.Tag)
+	}
+	if tag != "" && src != "" && !strings.Contains(src, "@") {
+		src = src + "@" + tag
+	} else if src == "" && tag != "" {
+		src = "webhook@" + tag
+	}
+	if src == "" {
+		if isDirectLoopbackRequest(r) {
+			src = "loopback"
+		} else {
+			src = "webhook"
+		}
+	}
+
+	if q.Get("sync") == "1" && isDirectLoopbackRequest(r) {
+		_ = c.RunOnce(r.Context(), src, true)
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Cache-Control", "no-store")
+		_ = json.NewEncoder(w).Encode(c.SummarySnapshot())
+		return
+	}
+
+	queued, active, runsTotal := c.EnqueueAsync(src)
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusAccepted)
 	_ = json.NewEncoder(w).Encode(map[string]any{
-		"status":     "accepted",
-		"queued":     queued,
-		"active":     active,
-		"source":     source,
-		"runs_total": runsTotal,
+		"status":         "accepted",
+		"async":          true,
+		"queued":         queued,
+		"active":         active,
+		"debounce_ms":    c.opts.Debounce.Milliseconds(),
+		"source":         src,
+		"trigger_source": src,
+		"runs_total":     runsTotal,
 	})
 }
 

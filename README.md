@@ -1,21 +1,28 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/branding/opl-mirror-logo-dark.webp" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/branding/opl-mirror-logo.webp" />
+    <img src="assets/branding/opl-mirror-logo.webp" alt="OPL Mirror logo" width="132" decoding="async" />
+  </picture>
+</p>
+
+<p align="center"><strong>English</strong> | <a href="./README.zh-CN.md">简体中文</a></p>
+
 <h1 align="center">OPL Mirror</h1>
 
-<p align="center">
-  <strong>Release-Aware, Zero-Dependency Software Distribution &amp; Artifact Caching Edge Gateway in Pure Go</strong>
-</p>
+<p align="center"><strong>Release-aware, zero-dependency software distribution and artifact caching edge gateway in pure Go.</strong></p>
+
+OPL Mirror (`opl-mirror`) is a single-binary (~7.5 MiB), zero-external-dependency edge distribution gateway built in pure Go (`~10–18 MiB` runtime RSS). Driven by one declarative JSON configuration (`opl_mirror_routes.v2`), it turns a modest edge VPS (`1–2 GiB RAM`, `20–40 GiB SSD`) into a self-pruning, proactively warmed mirror for **GitHub Releases, macOS Sparkle `appcast.xml` feeds, Electron/Tauri installers, mobile runtime archives, raw Git catalogs, and public GHCR/OCI container layers**.
+
+Built as the edge distribution pillar of the **One Person Lab** delivery architecture (`opl-release` &rarr; `opl-catalog` &rarr; **`opl-mirror`** &rarr; `opl-status`), `opl-mirror` contains **zero framework lock-in** and deploys out of the box for any open-source or commercial software team.
 
 <p align="center">
-  <strong>English</strong> | <a href="./README.zh-CN.md">简体中文</a>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/branding/opl-mirror-overview-dark.webp" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/branding/opl-mirror-overview.webp" />
+    <img src="assets/branding/opl-mirror-overview.webp" alt="OPL Mirror Release-Aware Edge Distribution Gateway Overview" width="100%" decoding="async" loading="lazy" />
+  </picture>
 </p>
-
-<p align="center">
-  <a href="./LICENSE"><img src="https://img.shields.io/badge/License-Apache_2.0-blue.svg" alt="License: Apache-2.0" /></a>
-  <a href="./go.mod"><img src="https://img.shields.io/badge/Go-1.23%2B-00ADD8.svg" alt="Go 1.23+" /></a>
-</p>
-
-**OPL Mirror** (`opl-mirror`) is a single-binary (~7.5 MiB), zero-external-dependency edge distribution gateway built in pure Go (`~10–18 MiB` runtime RSS). Driven entirely by a single declarative JSON file (`opl_mirror_routes.v2`), it turns any modest edge VPS (`1–2 GiB RAM`, `20–40 GiB SSD`) into a self-pruning, proactively warmed mirror for **GitHub Releases, macOS Sparkle `appcast.xml` feeds, Electron/Tauri installers, mobile runtime archives, raw Git catalogs, and public GHCR/OCI container layers**.
-
-Built as the edge distribution pillar of the **One Person Lab** delivery architecture (`opl-release` &rarr; `opl-catalog` &rarr; **`opl-mirror`** &rarr; `opl-status`), `opl-mirror` contains **zero framework lock-in** and works out of the box for any open-source or commercial software team.
 
 ## Why OPL Mirror?
 
@@ -24,7 +31,7 @@ Shipping cross-platform software from GitHub Releases and GHCR across global net
 - **Generic reverse proxies (`Nginx` / `Caddy`)** do not understand SemVer or CalVer release retention (`Keep-Latest-N`), cannot rewrite Sparkle `appcast.xml` enclosure URLs without breaking Ed25519 signatures, do not deduplicate `/releases/latest/download/App-1.2.0.dmg` against `/releases/v1.2.0/App-1.2.0.dmg`, cannot exchange short-lived GHCR anonymous OCI pull tokens, and cannot proactively warm release trees from GitHub Release webhooks.
 - **Enterprise artifact managers (`Nexus` / `Artifactory` / `Harbor`)** demand gigabytes of JVM, PostgreSQL, and Redis memory—far too heavy for lightweight edge nodes—and do not natively proxy desktop auto-update feeds or bootstrap scripts.
 
-`opl-mirror` bridges that gap with zero runtime dependencies and deterministic disk/bandwidth guardrails.
+`opl-mirror` bridges that gap with zero runtime dependencies and deterministic disk and bandwidth guardrails.
 
 ## Key Capabilities
 

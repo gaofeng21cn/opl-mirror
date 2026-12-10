@@ -1,21 +1,28 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/branding/opl-mirror-logo-dark.webp" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/branding/opl-mirror-logo.webp" />
+    <img src="assets/branding/opl-mirror-logo.webp" alt="OPL Mirror logo" width="132" decoding="async" />
+  </picture>
+</p>
+
+<p align="center"><a href="./README.md">English</a> | <strong>简体中文</strong></p>
+
 <h1 align="center">OPL Mirror</h1>
 
-<p align="center">
-  <strong>纯 Go 零第三方依赖的软件分发与版本感知边缘镜像网关</strong>
-</p>
+<p align="center"><strong>纯 Go 零第三方依赖的软件分发与版本感知边缘镜像网关。</strong></p>
 
-<p align="center">
-  <a href="./README.md">English</a> | <strong>简体中文</strong>
-</p>
-
-<p align="center">
-  <a href="./LICENSE"><img src="https://img.shields.io/badge/License-Apache_2.0-blue.svg" alt="License: Apache-2.0" /></a>
-  <a href="./go.mod"><img src="https://img.shields.io/badge/Go-1.23%2B-00ADD8.svg" alt="Go 1.23+" /></a>
-</p>
-
-**OPL Mirror**（`opl-mirror`）是一个基于纯 Go 标准库实现（**零外部模块依赖**）的轻量级软件分发与制品缓存边缘网关。编译后仅单个 ~7.5 MiB 静态二进制，常驻内存 `10–18 MiB`。只需一份声明式 `opl_mirror_routes.v2` JSON 配置，即可在 `1–2 GiB` 内存的边缘云主机上托管具备自淘汰与静默预热能力的 **GitHub Releases、macOS Sparkle `appcast.xml` 自动更新源、Electron/Tauri 安装包、移动端大型运行时归档包、Git Raw 目录以及 GHCR/OCI 公开容器镜像层**。
+OPL Mirror（`opl-mirror`）是一个基于纯 Go 标准库实现（**零外部模块依赖**）的轻量级软件分发与制品缓存边缘网关。编译后仅单个 ~7.5 MiB 静态二进制，常驻内存 `10–18 MiB`。只需一份声明式 `opl_mirror_routes.v2` JSON 配置，即可在 `1–2 GiB` 内存的边缘云主机上托管具备自淘汰与静默预热能力的 **GitHub Releases、macOS Sparkle `appcast.xml` 自动更新源、Electron/Tauri 安装包、移动端大型运行时归档包、Git Raw 目录以及 GHCR/OCI 公开容器镜像层**。
 
 作为 **One Person Lab** 软件交付基础设施四件套（`opl-release` 发版控制面 &rarr; `opl-catalog` 签名包目录 &rarr; **`opl-mirror` 边缘分发网关** &rarr; `opl-status` 可用性与成本观测）中的边缘分发底座，`opl-mirror` 在代码层保持 **100% 零业务耦合**，任何开源或商业团队均可直接开箱部署。
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/branding/opl-mirror-overview-dark.webp" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/branding/opl-mirror-overview.webp" />
+    <img src="assets/branding/opl-mirror-overview.webp" alt="OPL Mirror 版本感知边缘分发网关总览图" width="100%" decoding="async" loading="lazy" />
+  </picture>
+</p>
 
 ## 核心解决什么痛点？
 

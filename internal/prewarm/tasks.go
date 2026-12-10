@@ -3,20 +3,27 @@ package prewarm
 import (
 	"context"
 	"encoding/json"
+	"net/http"
 	"net/url"
 	"os"
 	"path"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 
+	"opl-mirror/internal/cache"
 	"opl-mirror/internal/config"
 	"opl-mirror/internal/providers"
 	"opl-mirror/internal/router"
 )
 
-var atomFeedTagExtractRe = regexp.MustCompile(`/releases/tag/([^"'<>?\s]+)`)
+var (
+	atomFeedTagExtractRe = regexp.MustCompile(`/releases/tag/([^"'<>?\s]+)`)
+	appcastEnclosureRe   = regexp.MustCompile(`enclosure[^>]+url="([^"]+)"`)
+	gitCommitSHARe       = regexp.MustCompile(`^[0-9a-f]{40}$`)
+)
 
 type targetCollector struct {
 	order []string
@@ -170,7 +177,8 @@ func (c *Coordinator) discoverAllTargets(ctx context.Context, cc *config.Compile
 				tc.add(p, forceMutable, false)
 			}
 
-		case "text_version_template":
+		case "text_version_template", "regex_version_matrix":
+			isOptional := spec.Kind == "regex_version_matrix"
 			raw, out, ok := c.warmAndReadCachedBytes(ctx, cc, spec.SourcePath, forceMutable)
 			outcomes = append(outcomes, out)
 			ver := strings.TrimSpace(spec.DefaultVersion)
@@ -188,7 +196,7 @@ func (c *Coordinator) discoverAllTargets(ctx context.Context, cc *config.Compile
 					"tag":     "v" + strings.TrimPrefix(ver, "v"),
 				}
 				for _, tmpl := range spec.TargetTemplates {
-					tc.add(config.ExpandTemplate(tmpl, vars), false, false)
+					tc.add(config.ExpandTemplate(tmpl, vars), false, isOptional)
 				}
 			}
 
@@ -217,6 +225,42 @@ func (c *Coordinator) discoverAllTargets(ctx context.Context, cc *config.Compile
 				}
 			}
 
+		case "json_path_scan":
+			raw, out, ok := c.warmAndReadCachedBytes(ctx, cc, spec.Path, forceMutable)
+			outcomes = append(outcomes, out)
+			if !ok || ct.ExtractRe == nil {
+				continue
+			}
+			for _, m := range ct.ExtractRe.FindAllStringSubmatch(string(raw), 64) {
+				if len(m) >= 2 && strings.HasPrefix(m[1], "/") && !strings.Contains(m[1], "..") {
+					tc.add(m[1], false, true)
+				}
+			}
+
+		case "github_commit_archive":
+			if spec.CommitAPIPath == "" {
+				continue
+			}
+			raw, out, ok := c.warmAndReadCachedBytes(ctx, cc, spec.CommitAPIPath, forceMutable)
+			outcomes = append(outcomes, out)
+			if !ok {
+				continue
+			}
+			var payload struct {
+				SHA string `json:"sha"`
+			}
+			if json.Unmarshal(raw, &payload) != nil {
+				continue
+			}
+			sha := strings.ToLower(strings.TrimSpace(payload.SHA))
+			if !gitCommitSHARe.MatchString(sha) {
+				continue
+			}
+			vars := map[string]string{"sha": sha, "ref": sha}
+			for _, tmpl := range spec.TargetTemplates {
+				tc.add(config.ExpandTemplate(tmpl, vars), false, true)
+			}
+
 		case "channel_manifest":
 			raw, out, ok := c.warmAndReadCachedBytes(ctx, cc, spec.Path, forceMutable)
 			outcomes = append(outcomes, out)
@@ -227,10 +271,15 @@ func (c *Coordinator) discoverAllTargets(ctx context.Context, cc *config.Compile
 			if json.Unmarshal(raw, &doc) != nil {
 				continue
 			}
-			for _, key := range []string{"snapshot", "snapshot_id"} {
-				if snapID, ok := doc[key].(string); ok && config.SingleSegmentRe.MatchString(snapID) && spec.SnapshotPrefix != "" {
-					tc.add(strings.TrimRight(spec.SnapshotPrefix, "/")+"/"+snapID+"/manifest.json", false, true)
-				}
+			snapPfx := strings.TrimRight(spec.SnapshotPrefix, "/")
+			if snapPfx == "" && spec.Path != "" {
+				snapPfx = path.Dir(path.Dir(spec.Path)) + "/snapshots"
+			}
+			if snapID, ok := doc["snapshot_id"].(string); ok && config.SingleSegmentRe.MatchString(snapID) && snapPfx != "" {
+				tc.add(snapPfx+"/"+snapID+".json", false, true)
+			}
+			if snapID, ok := doc["snapshot"].(string); ok && config.SingleSegmentRe.MatchString(snapID) && snapPfx != "" {
+				tc.add(snapPfx+"/"+snapID+"/manifest.json", false, true)
 			}
 			collectChannelMirrorPointers(doc, func(joinedPath string) {
 				if _, matched := cc.ResolveCacheKeyForURLPath(joinedPath); matched {
@@ -240,9 +289,9 @@ func (c *Coordinator) discoverAllTargets(ctx context.Context, cc *config.Compile
 			collectStringsFromJSON(doc, func(s string) {
 				for _, ap := range spec.ArchivePrefixes {
 					if strings.HasPrefix(s, ap) {
-						tc.add(s, false, false)
+						tc.add(s, false, true)
 					} else if strings.HasPrefix(strings.TrimPrefix(s, "/"), strings.Trim(ap, "/")+"/") {
-						tc.add("/"+strings.TrimPrefix(s, "/"), false, false)
+						tc.add("/"+strings.TrimPrefix(s, "/"), false, true)
 					}
 				}
 			})
@@ -275,14 +324,51 @@ func (c *Coordinator) discoverAllTargets(ctx context.Context, cc *config.Compile
 			if !ok {
 				continue
 			}
+			assetPfx := spec.AssetPrefix
+			if assetPfx == "" && spec.Path != "" {
+				assetPfx = path.Dir(spec.Path) + "/"
+			}
+			var feed struct {
+				Plugins map[string][]struct {
+					Version    string `json:"version"`
+					TarballURL string `json:"tarballUrl"`
+				} `json:"plugins"`
+			}
+			if json.Unmarshal(raw, &feed) == nil && len(feed.Plugins) > 0 {
+				names := make([]string, 0, len(feed.Plugins))
+				for k := range feed.Plugins {
+					names = append(names, k)
+				}
+				sort.Strings(names)
+				for _, pkgName := range names {
+					entries := feed.Plugins[pkgName]
+					if len(entries) == 0 {
+						continue
+					}
+					bestIdx := 0
+					for i := 1; i < len(entries); i++ {
+						if cache.CompareVersionStrings(entries[i].Version, entries[bestIdx].Version) > 0 {
+							bestIdx = i
+						}
+					}
+					u := strings.TrimSpace(entries[bestIdx].TarballURL)
+					if u != "" {
+						asset := path.Base(u)
+						if strings.HasSuffix(asset, ".tgz") && config.SingleSegmentRe.MatchString(asset) {
+							tc.add(strings.TrimRight(assetPfx, "/")+"/"+asset, false, true)
+						}
+					}
+				}
+				continue
+			}
 			var doc any
 			if json.Unmarshal(raw, &doc) != nil {
 				continue
 			}
 			collectStringsFromJSON(doc, func(s string) {
 				if strings.HasSuffix(s, ".tgz") || strings.HasSuffix(s, ".tar.gz") || strings.HasSuffix(s, ".zip") {
-					if mp := toMirrorPathWithPrefix(s, spec.AssetPrefix); mp != "" {
-						tc.add(mp, false, false)
+					if mp := toMirrorPathWithPrefix(s, assetPfx); mp != "" {
+						tc.add(mp, false, true)
 					}
 				}
 			})
@@ -291,13 +377,13 @@ func (c *Coordinator) discoverAllTargets(ctx context.Context, cc *config.Compile
 			for _, repo := range spec.Repos {
 				if spec.APIPathTemplate != "" {
 					p := strings.ReplaceAll(spec.APIPathTemplate, "${repo}", repo)
-					tc.add(p, forceMutable, false)
+					tc.add(p, forceMutable, true)
 				}
 			}
 			for _, repo := range spec.AtomRepos {
 				if spec.AtomPathTemplate != "" {
 					atomPath := strings.ReplaceAll(spec.AtomPathTemplate, "${repo}", repo)
-					tc.add(atomPath, forceMutable, true)
+					tc.add(atomPath, true, true)
 				}
 			}
 
@@ -319,10 +405,7 @@ func (c *Coordinator) discoverAllTargets(ctx context.Context, cc *config.Compile
 
 		case "github_release_assets", "electron_release_assets":
 			routePrefix := strings.TrimRight(spec.RoutePrefix, "/")
-			for _, em := range spec.ExtraManifests {
-				tc.add(routePrefix+"/latest/"+strings.TrimPrefix(em, "/"), true, true)
-			}
-			if spec.ReleaseAPIPath == "" {
+			if spec.ReleaseAPIPath == "" || routePrefix == "" {
 				continue
 			}
 			raw, out, ok := c.warmAndReadCachedBytes(ctx, cc, spec.ReleaseAPIPath, forceMutable)
@@ -332,26 +415,44 @@ func (c *Coordinator) discoverAllTargets(ctx context.Context, cc *config.Compile
 			}
 			var relDoc struct {
 				TagName string `json:"tag_name"`
+				Draft   bool   `json:"draft"`
 				Assets  []struct {
 					Name string `json:"name"`
 				} `json:"assets"`
 			}
-			if json.Unmarshal(raw, &relDoc) != nil || relDoc.TagName == "" {
+			if json.Unmarshal(raw, &relDoc) != nil || relDoc.TagName == "" || relDoc.Draft {
 				continue
 			}
+			extraSet := make(map[string]bool, len(spec.ExtraManifests))
+			for _, em := range spec.ExtraManifests {
+				extraSet[em] = true
+			}
 			for _, a := range relDoc.Assets {
-				if a.Name == "" {
+				name := a.Name
+				if name == "" {
 					continue
 				}
-				if ct.AssetRe != nil && !ct.AssetRe.MatchString(a.Name) {
-					continue
+				isUpdaterMeta := cache.IsMutableReleaseManifest(name) || strings.HasSuffix(name, ".blockmap") || extraSet[name]
+				isMatchedBundle := ct.AssetRe != nil && ct.AssetRe.MatchString(name)
+				if isUpdaterMeta || isMatchedBundle {
+					tc.add(routePrefix+"/"+relDoc.TagName+"/"+name, cache.IsMutableReleaseManifest(name), true)
 				}
-				tc.add(routePrefix+"/"+relDoc.TagName+"/"+a.Name, false, false)
 			}
 
 		case "sparkle_appcast":
-			for _, p := range spec.Paths {
-				tc.add(p, true, true)
+			for _, acPath := range spec.Paths {
+				rawXML, out, ok := c.warmAndReadCachedBytes(ctx, cc, acPath, true)
+				if out.status != http.StatusNotFound {
+					outcomes = append(outcomes, out)
+				}
+				if !ok {
+					continue
+				}
+				for _, m := range appcastEnclosureRe.FindAllStringSubmatch(string(rawXML), 8) {
+					if u, perr := url.Parse(strings.TrimSpace(m[1])); perr == nil && strings.HasPrefix(u.Path, "/") {
+						tc.add(u.Path, false, true)
+					}
+				}
 			}
 
 		case "runtime_deps":
@@ -376,7 +477,7 @@ func (c *Coordinator) discoverAllTargets(ctx context.Context, cc *config.Compile
 					}
 					continue
 				}
-				tc.add(targetPath, false, false)
+				tc.add(targetPath, false, true)
 			}
 		}
 	}
