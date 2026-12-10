@@ -283,3 +283,83 @@ func TestRouterAllRouteKindsSparkleRewriteDirectDownloadAndSWR(t *testing.T) {
 		t.Fatalf("expected STALE fallback 200 OK, got code=%d hdr=%q", recIdxStale.Code, recIdxStale.Header().Get("X-Cache-Status"))
 	}
 }
+
+func TestDirectDownloadMultiTrackAtomFallback(t *testing.T) {
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/repos/acme-labs/multi/releases/latest":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"tag_name": "v1.2.1",
+				"assets": []map[string]any{
+					{"name": "multi-openwrt-arm64.ipk"},
+				},
+			})
+		case "/acme-labs/multi/releases.atom":
+			w.Header().Set("Content-Type", "application/atom+xml")
+			_, _ = w.Write([]byte(`<feed>
+				<entry><link href="/acme-labs/multi/releases/tag/v1.2.1"/></entry>
+				<entry><link href="/acme-labs/multi/releases/tag/macos-stable"/></entry>
+			</feed>`))
+		case "/acme-labs/multi/releases/expanded_assets/v1.2.1":
+			_, _ = w.Write([]byte(`<a href="/acme-labs/multi/releases/download/v1.2.1/multi-openwrt-arm64.ipk">ipk</a>`))
+		case "/acme-labs/multi/releases/expanded_assets/macos-stable":
+			_, _ = w.Write([]byte(`<a href="/acme-labs/multi/releases/download/macos-stable/Multi-1.2.0-arm64.dmg">dmg</a>`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer up.Close()
+
+	cfg := config.File{
+		Schema: config.SchemaV2,
+		Site: config.SiteConfig{
+			GitHubAPIBase: up.URL + "/api",
+			GitHubWebBase: up.URL,
+			DefaultOwner:  "acme-labs",
+		},
+		DirectDownloads: []config.DirectDownloadSpec{
+			{
+				ID:            "multi-macos",
+				Product:       "multi",
+				Repo:          "multi",
+				RoutePrefix:   "/multi-releases",
+				AssetPatterns: []string{`\.dmg$`},
+			},
+		},
+		Routes: []config.RouteSpec{
+			{
+				ID:           "multi-releases",
+				Product:      "multi",
+				Kind:         config.KindGitHubRelease,
+				Prefix:       "/multi-releases/",
+				CachePrefix:  "multi-releases",
+				UpstreamBase: up.URL + "/acme-labs/multi/releases",
+				TagRegex:     `^(?:macos-stable|v[0-9A-Za-z._-]+)$`,
+			},
+		},
+	}
+
+	cc, err := config.Compile(cfg, "multi-track-test")
+	if err != nil {
+		t.Fatalf("Compile failed: %v", err)
+	}
+	st, err := cache.NewStore(t.TempDir(), cache.Options{
+		HotMaxBytes:   8 * 1024 * 1024,
+		HeavyMaxBytes: 16 * 1024 * 1024,
+	}, cc)
+	if err != nil {
+		t.Fatalf("NewStore failed: %v", err)
+	}
+	defer st.Close()
+	rt := router.New(st)
+
+	req := httptest.NewRequest(http.MethodGet, "/download/multi-macos", nil)
+	req.Host = "127.0.0.1:18080"
+	rec := httptest.NewRecorder()
+	if !rt.ServeRoute(cc, rec, req) {
+		t.Fatal("expected ServeRoute to match /download/multi-macos")
+	}
+	if rec.Code != http.StatusFound || !strings.HasSuffix(rec.Header().Get("Location"), "/multi-releases/macos-stable/Multi-1.2.0-arm64.dmg") {
+		t.Fatalf("expected fallback redirect to macos-stable DMG, got code=%d loc=%q body=%s", rec.Code, rec.Header().Get("Location"), rec.Body.String())
+	}
+}
