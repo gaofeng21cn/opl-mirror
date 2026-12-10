@@ -1,0 +1,279 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://dl.example.com/schemas/opl_mirror_routes.v2.schema.json",
+  "title": "OPL Mirror Declarative Routes Configuration (v2)",
+  "type": "object",
+  "required": [
+    "schema",
+    "routes"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "schema": {
+      "type": "string",
+      "enum": [
+        "opl_mirror_routes.v2",
+        "dl_cache_routes.v2",
+        "opl_dl_routes.v1"
+      ]
+    },
+    "site": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "public_origin": {
+          "type": "string"
+        },
+        "root_redirect_url": {
+          "type": "string"
+        },
+        "github_api_base": {
+          "type": "string"
+        },
+        "github_web_base": {
+          "type": "string"
+        },
+        "default_owner": {
+          "type": "string"
+        },
+        "user_agent": {
+          "type": "string"
+        },
+        "legacy_headers": {
+          "type": "boolean"
+        }
+      }
+    },
+    "direct_downloads": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "id",
+          "product",
+          "repo",
+          "route_prefix",
+          "asset_patterns"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "aliases": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "product": {
+            "type": "string"
+          },
+          "owner": {
+            "type": "string"
+          },
+          "repo": {
+            "type": "string"
+          },
+          "route_prefix": {
+            "type": "string"
+          },
+          "tag_prefix": {
+            "type": "string"
+          },
+          "use_atom_feed": {
+            "type": "boolean"
+          },
+          "prewarm": {
+            "type": "boolean"
+          },
+          "asset_patterns": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "minItems": 1
+          }
+        }
+      }
+    },
+    "prewarm": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "workers": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 32
+        },
+        "tasks": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "static",
+                  "text_version_template",
+                  "regex_extract_templates",
+                  "channel_manifest",
+                  "json_catalog",
+                  "plugins_manifest",
+                  "plugin_feed",
+                  "dsh_plugins_manifest",
+                  "github_releases_api",
+                  "github_releases",
+                  "github_atom_expanded",
+                  "github_release_assets",
+                  "electron_release_assets",
+                  "sparkle_appcast",
+                  "runtime_deps",
+                  "direct_downloads"
+                ]
+              },
+              "paths": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "path": {
+                "type": "string"
+              },
+              "source_path": {
+                "type": "string"
+              },
+              "version_regex": {
+                "type": "string"
+              },
+              "default_version": {
+                "type": "string"
+              },
+              "extract_regex": {
+                "type": "string"
+              },
+              "target_templates": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "snapshot_prefix": {
+                "type": "string"
+              },
+              "archive_prefixes": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "asset_prefix": {
+                "type": "string"
+              },
+              "trigger_repo": {
+                "type": "string"
+              },
+              "commit_api_path": {
+                "type": "string"
+              },
+              "repos": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "api_path_template": {
+                "type": "string"
+              },
+              "atom_repos": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "atom_path_template": {
+                "type": "string"
+              },
+              "release_api_path": {
+                "type": "string"
+              },
+              "route_prefix": {
+                "type": "string"
+              },
+              "extra_manifests": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "asset_regex": {
+                "type": "string"
+              }
+            }
+          }
+        }
+      }
+    },
+    "routes": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "required": [
+          "id",
+          "product",
+          "kind",
+          "cache_prefix"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9._-]{0,127}$"
+          },
+          "product": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9._-]{0,127}$"
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "raw_tree",
+              "oci_public",
+              "github_release",
+              "channels",
+              "opl_channels",
+              "runtime_deps",
+              "template"
+            ]
+          },
+          "prefix": {
+            "type": "string"
+          },
+          "token_path": {
+            "type": "string"
+          },
+          "cache_prefix": {
+            "type": "string"
+          },
+          "upstream_base": {
+            "type": "string"
+          },
+          "owner": {
+            "type": "string"
+          },
+          "tier": {
+            "type": "string",
+            "enum": [
+              "hot",
+              "heavy"
+            ]
+          }
+        }
+      }
+    }
+  }
+}

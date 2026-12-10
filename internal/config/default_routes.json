@@ -1,0 +1,28 @@
+{
+  "schema": "opl_mirror_routes.v2",
+  "site": {
+    "public_origin": "https://dl.example.com",
+    "github_api_base": "https://api.github.com",
+    "github_web_base": "https://github.com",
+    "default_owner": "acme-labs",
+    "user_agent": "opl-mirror/1.0",
+    "legacy_headers": false
+  },
+  "prewarm": {
+    "workers": 4
+  },
+  "routes": [
+    {
+      "id": "example-releases",
+      "product": "app",
+      "kind": "github_release",
+      "prefix": "/releases/",
+      "cache_prefix": "app-releases",
+      "upstream_base": "https://github.com/acme-labs/acme-app/releases",
+      "tag_regex": "^v[0-9]+\\.[0-9]+\\.[0-9]+(-[0-9A-Za-z.-]+)?$",
+      "latest_ttl_seconds": 300,
+      "heavy_ttl_seconds": 604800,
+      "bypass_nightly": true
+    }
+  ]
+}

@@ -1,0 +1,51 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Go 1.23 Vet, Race Tests & Static Builds
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.23.x'
+          cache: false
+
+      - name: Check gofmt formatting
+        run: |
+          unformatted=$(gofmt -l .)
+          if [ -n "$unformatted" ]; then
+            echo "Unformatted Go files:"
+            echo "$unformatted"
+            exit 1
+          fi
+
+      - name: Verify zero external Go dependencies
+        run: |
+          if grep -E '^require' go.mod; then
+            echo "External module dependencies are not permitted in go.mod"
+            exit 1
+          fi
+
+      - name: Run go vet
+        run: go vet ./...
+
+      - name: Run race-enabled unit test suite
+        run: go test -race -v -count=1 ./...
+
+      - name: Build static binaries and validate example configs
+        run: |
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o dist/opl-mirror-linux-amd64 ./cmd/opl-mirror
+          CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o dist/opl-mirror-darwin-arm64 ./cmd/opl-mirror
+          for cfg in configs/examples/*.json; do
+            ./dist/opl-mirror-linux-amd64 -routes-file "$cfg" -validate-routes
+          done

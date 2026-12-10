@@ -1,0 +1,153 @@
+{
+  "schema": "opl_mirror_routes.v2",
+  "site": {
+    "public_origin": "https://dl.example.com",
+    "root_redirect_url": "https://example.com",
+    "github_api_base": "https://api.github.com",
+    "github_web_base": "https://github.com",
+    "default_owner": "acme-labs",
+    "user_agent": "acme-edge-cache/2.0",
+    "legacy_headers": false
+  },
+  "direct_downloads": [
+    {
+      "id": "studio-mac-arm64",
+      "aliases": [
+        "studio-mac"
+      ],
+      "product": "studio",
+      "repo": "acme-studio",
+      "route_prefix": "/studio/releases",
+      "asset_patterns": [
+        "^AcmeStudio-.*-arm64\\.dmg$"
+      ]
+    }
+  ],
+  "prewarm": {
+    "workers": 4,
+    "tasks": [
+      {
+        "kind": "static",
+        "paths": [
+          "/catalog/index.json",
+          "/channels/canary/manifest.json"
+        ]
+      },
+      {
+        "kind": "channel_manifest",
+        "path": "/channels/stable/manifest.json",
+        "snapshot_prefix": "/channels/snapshots/",
+        "archive_prefixes": [
+          "/plugins/"
+        ]
+      },
+      {
+        "kind": "runtime_deps"
+      },
+      {
+        "kind": "direct_downloads"
+      }
+    ]
+  },
+  "routes": [
+    {
+      "id": "catalog-raw",
+      "product": "catalog",
+      "kind": "raw_tree",
+      "prefix": "/catalog/",
+      "cache_prefix": "catalog",
+      "upstream_base": "https://raw.githubusercontent.com/acme-labs/acme-catalog/main",
+      "exact_paths": [
+        "index.json"
+      ],
+      "allowed_prefixes": [
+        "packs/",
+        "schemas/"
+      ],
+      "immutable_regex": "^packs/[a-z0-9._-]+-[0-9]+\\.[0-9]+\\.[0-9]+\\.tar\\.gz$",
+      "immutable_ttl_seconds": 604800,
+      "short_ttl_paths": [
+        "index.json"
+      ],
+      "short_ttl_seconds": 300,
+      "default_ttl_seconds": 1800
+    },
+    {
+      "id": "channels-mirror",
+      "product": "channels",
+      "kind": "channels",
+      "prefix": "/channels/",
+      "cache_prefix": "channels",
+      "upstream_base": "https://raw.githubusercontent.com/acme-labs/acme-channels/main",
+      "stable_ttl_seconds": 300,
+      "canary_ttl_seconds": 60,
+      "snapshot_ttl_seconds": 86400
+    },
+    {
+      "id": "oci-ghcr-public",
+      "product": "containers",
+      "kind": "oci_public",
+      "prefix": "/v2/",
+      "token_path": "/v2/token",
+      "cache_prefix": "ghcr",
+      "upstream_base": "https://ghcr.io",
+      "owner": "acme-labs",
+      "allowed_repo_regex": "^[a-z0-9][a-z0-9._/-]{0,127}$",
+      "forbidden_prefixes": [
+        "internal-"
+      ],
+      "manifest_ttl_seconds": 300
+    },
+    {
+      "id": "studio-releases",
+      "product": "studio",
+      "kind": "github_release",
+      "prefix": "/studio/releases/",
+      "cache_prefix": "studio-releases",
+      "upstream_base": "https://github.com/acme-labs/acme-studio/releases",
+      "tag_regex": "^v[0-9]+\\.[0-9]+\\.[0-9]+(-[0-9A-Za-z.-]+)?$",
+      "latest_versioned_asset_regex": "^AcmeStudio-([0-9]+\\.[0-9]+\\.[0-9]+)-[A-Za-z0-9._-]+\\.(?:dmg|zip|exe)$",
+      "latest_ttl_seconds": 300,
+      "heavy_ttl_seconds": 604800,
+      "bypass_nightly": true
+    },
+    {
+      "id": "plugins-tarballs",
+      "product": "plugins",
+      "kind": "template",
+      "cache_prefix": "plugins",
+      "match": "^/plugins/(?P<ver>v[0-9]+\\.[0-9]+\\.[0-9]+)/(?P<asset>[a-z0-9._-]+\\.tgz)$",
+      "upstream": "https://github.com/acme-labs/acme-plugins/releases/download/${ver}/${asset}",
+      "cache_key": "plugins/${ver}/${asset}",
+      "mode": "stream",
+      "immutable": true,
+      "ttl_seconds": 604800
+    },
+    {
+      "id": "bootstrap-script",
+      "product": "installer",
+      "kind": "template",
+      "cache_prefix": "installer",
+      "match": "^/install/(?P<name>install\\.sh)$",
+      "upstream": "https://raw.githubusercontent.com/acme-labs/acme-installer/main/${name}",
+      "cache_key": "installer/${name}",
+      "mode": "buffered",
+      "ttl_seconds": 300,
+      "replace_from": "https://github.com/acme-labs/acme-studio/releases/download",
+      "replace_to": "${PUBLIC_ORIGIN}/studio/releases"
+    },
+    {
+      "id": "runtime-deps",
+      "product": "runtime",
+      "kind": "runtime_deps",
+      "prefix": "/runtime-deps/",
+      "cache_prefix": "runtime-deps",
+      "enabled_tools": [
+        "gh"
+      ],
+      "tool_repositories": {
+        "gh": "cli/cli"
+      }
+    }
+  ]
+}

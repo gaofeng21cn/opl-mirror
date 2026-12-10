@@ -1,0 +1,20 @@
+name: Trigger OPL Mirror Edge Prewarm
+
+on:
+  release:
+    types: [published, edited]
+  workflow_dispatch:
+
+jobs:
+  trigger-prewarm:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Notify OPL Mirror edge node asynchronously
+        env:
+          OPL_MIRROR_ORIGIN: ${{ secrets.OPL_MIRROR_ORIGIN }}
+          OPL_MIRROR_PREWARM_TOKEN: ${{ secrets.OPL_MIRROR_PREWARM_TOKEN }}
+        run: |
+          curl -fsS -X POST "${OPL_MIRROR_ORIGIN}/_/prewarm" \
+            -H "Authorization: Bearer ${OPL_MIRROR_PREWARM_TOKEN}" \
+            -H "Content-Type: application/json" \
+            -d "{\"repo\":\"${{ github.repository }}\",\"source\":\"github-release:${{ github.event.release.tag_name || 'manual' }}\"}"

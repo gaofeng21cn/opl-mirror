@@ -1,0 +1,49 @@
+{
+  "schema": "opl_mirror_routes.v2",
+  "site": {
+    "public_origin": "https://dl.example.com",
+    "default_owner": "acme-labs",
+    "user_agent": "acme-opl-mirror/1.0",
+    "legacy_headers": false
+  },
+  "direct_downloads": [
+    {
+      "id": "cli-macos-arm64",
+      "aliases": [
+        "mac"
+      ],
+      "product": "cli",
+      "repo": "acme-cli",
+      "route_prefix": "/cli/releases",
+      "asset_patterns": [
+        "^acme-cli-.*-darwin-arm64\\.tar\\.gz$"
+      ]
+    },
+    {
+      "id": "cli-linux-amd64",
+      "aliases": [
+        "linux"
+      ],
+      "product": "cli",
+      "repo": "acme-cli",
+      "route_prefix": "/cli/releases",
+      "asset_patterns": [
+        "^acme-cli-.*-linux-amd64\\.tar\\.gz$"
+      ]
+    }
+  ],
+  "routes": [
+    {
+      "id": "cli-github-releases",
+      "product": "cli",
+      "kind": "github_release",
+      "prefix": "/cli/releases/",
+      "cache_prefix": "cli-releases",
+      "upstream_base": "https://github.com/acme-labs/acme-cli/releases",
+      "tag_regex": "^v[0-9]+\\.[0-9]+\\.[0-9]+$",
+      "latest_versioned_asset_regex": "^acme-cli-([0-9]+\\.[0-9]+\\.[0-9]+)-[a-z0-9-]+\\.tar\\.gz$",
+      "latest_ttl_seconds": 300,
+      "heavy_ttl_seconds": 604800
+    }
+  ]
+}

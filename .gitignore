@@ -1,0 +1,6 @@
+/dl-cache
+/bin/
+/dist/
+*.test
+*.out
+.DS_Store

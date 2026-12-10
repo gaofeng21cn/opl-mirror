@@ -1,0 +1,36 @@
+[Unit]
+Description=OPL Mirror Release-Aware Software Distribution Caching Gateway
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=opl-mirror
+Group=opl-mirror
+ExecStart=/usr/local/bin/opl-mirror \
+  -listen=127.0.0.1:18080 \
+  -cache-dir=/var/cache/opl-mirror \
+  -routes-file=/etc/opl-mirror/routes.json \
+  -hot-max-bytes=2147483648 \
+  -heavy-max-bytes=6442450944 \
+  -min-free-bytes=6442450944 \
+  -keep-versions=2 \
+  -egress-limit-mbps=140 \
+  -max-conns-per-ip=8 \
+  -prewarm=true \
+  -prewarm-workers=4 \
+  -prewarm-token-file=/etc/opl-mirror/prewarm.token \
+  -github-token-file=/etc/opl-mirror/github.token
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=always
+RestartSec=3
+LimitNOFILE=65535
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/var/cache/opl-mirror
+ReadOnlyPaths=/etc/opl-mirror
+
+[Install]
+WantedBy=multi-user.target

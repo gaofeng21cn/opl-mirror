@@ -1,0 +1,62 @@
+{
+  "schema": "opl_mirror_routes.v2",
+  "site": {
+    "public_origin": "https://downloads.example.com",
+    "root_redirect_url": "https://example.com/downloads",
+    "default_owner": "acme-labs",
+    "user_agent": "acme-desktop-mirror/2.0",
+    "legacy_headers": false
+  },
+  "direct_downloads": [
+    {
+      "id": "desktop-mac-arm64",
+      "product": "desktop",
+      "repo": "acme-desktop",
+      "route_prefix": "/desktop/releases",
+      "asset_patterns": [
+        "^AcmeDesktop-.*-arm64\\.dmg$"
+      ]
+    },
+    {
+      "id": "desktop-win-x64",
+      "product": "desktop",
+      "repo": "acme-desktop",
+      "route_prefix": "/desktop/releases",
+      "asset_patterns": [
+        "^AcmeDesktop-Setup-.*-x64\\.exe$"
+      ]
+    }
+  ],
+  "prewarm": {
+    "workers": 4,
+    "tasks": [
+      {
+        "kind": "static",
+        "paths": [
+          "/desktop/releases/latest/appcast.xml",
+          "/desktop/releases/latest/latest-mac.yml",
+          "/desktop/releases/latest/latest.yml"
+        ]
+      },
+      {
+        "kind": "direct_downloads"
+      }
+    ]
+  },
+  "routes": [
+    {
+      "id": "desktop-releases",
+      "product": "desktop",
+      "kind": "github_release",
+      "prefix": "/desktop/releases/",
+      "cache_prefix": "desktop-releases",
+      "upstream_base": "https://github.com/acme-labs/acme-desktop/releases",
+      "tag_regex": "^(v[0-9]+\\.[0-9]+\\.[0-9]+(-[0-9A-Za-z.-]+)?|nightly-[0-9]{8})$",
+      "latest_versioned_asset_regex": "^AcmeDesktop-(?:Setup-)?([0-9]+\\.[0-9]+\\.[0-9]+)-[A-Za-z0-9._-]+\\.(?:dmg|zip|exe|AppImage)$",
+      "latest_ttl_seconds": 300,
+      "heavy_ttl_seconds": 604800,
+      "bypass_nightly": true,
+      "calver_migration_max_major": 25
+    }
+  ]
+}

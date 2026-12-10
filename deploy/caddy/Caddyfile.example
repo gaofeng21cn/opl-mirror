@@ -1,0 +1,15 @@
+dl.example.com {
+	encode zstd gzip
+
+	@metrics_blocked {
+		path /metrics
+		not remote_ip 127.0.0.1 ::1 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16
+	}
+	respond @metrics_blocked 403
+
+	reverse_proxy 127.0.0.1:18080 {
+		flush_interval -1
+		header_up X-Real-IP {remote_host}
+		header_up X-Forwarded-Proto {scheme}
+	}
+}
