@@ -318,4 +318,3 @@ func TestConcurrentWorkerPoolPrewarmChannelPointersRenewalAndDebouncedWebhook(t 
 		t.Fatalf("expected last trigger source webhook-during-runonce, got %q", gateSum.LastTriggerSource)
 	}
 }
-
