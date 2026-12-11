@@ -139,30 +139,32 @@ func (c *Coordinator) Stop() {
 	}
 	c.queued = false
 	c.rerunPending = false
+	c.idleCond.Broadcast()
 	c.mu.Unlock()
 
 	if c.bgCancel != nil {
 		c.bgCancel()
 	}
+	c.mu.Lock()
+	c.idleCond.Broadcast()
+	c.mu.Unlock()
 	c.wg.Wait()
 }
 
 func (c *Coordinator) WaitIdle(ctx context.Context) error {
-	done := make(chan struct{})
-	go func() {
+	stop := context.AfterFunc(ctx, func() {
 		c.mu.Lock()
-		for c.active || c.queued || c.rerunPending {
-			c.idleCond.Wait()
-		}
+		c.idleCond.Broadcast()
 		c.mu.Unlock()
-		close(done)
-	}()
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-done:
-		return nil
+	})
+	defer stop()
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for (c.active || c.queued || c.rerunPending) && ctx.Err() == nil {
+		c.idleCond.Wait()
 	}
+	return ctx.Err()
 }
 
 func (c *Coordinator) effectiveWorkers(cc *config.CompiledConfig) int {
@@ -217,25 +219,9 @@ func (c *Coordinator) EnqueueAsync(source string) (queued bool, active bool, run
 	return true, false, c.runsTotal
 }
 
-func (c *Coordinator) triggerSyncOrQueue(source string, forceMutable bool) error {
-	c.mu.Lock()
-	if c.bgCtx.Err() != nil {
-		c.mu.Unlock()
-		return c.bgCtx.Err()
-	}
-	if c.active {
-		if forceMutable {
-			c.rerunPending = true
-			c.rerunSource = source
-		}
-		c.mu.Unlock()
-		return nil
-	}
-	c.active = true
-	c.mu.Unlock()
-
-	curSource := source
-	curForce := forceMutable
+func (c *Coordinator) drainActiveCycles(initialSource string, initialForce bool) error {
+	curSource := initialSource
+	curForce := initialForce
 	var lastErr error
 
 	for {
@@ -260,10 +246,41 @@ func (c *Coordinator) triggerSyncOrQueue(source string, forceMutable bool) error
 	}
 }
 
-func (c *Coordinator) RunOnce(ctx context.Context, source string, forceMutable bool) error {
+func (c *Coordinator) triggerSyncOrQueue(source string, forceMutable bool) error {
 	c.mu.Lock()
-	for c.active {
+	if c.bgCtx.Err() != nil {
+		c.mu.Unlock()
+		return c.bgCtx.Err()
+	}
+	if c.active {
+		if forceMutable {
+			c.rerunPending = true
+			c.rerunSource = source
+		}
+		c.mu.Unlock()
+		return nil
+	}
+	c.active = true
+	c.mu.Unlock()
+
+	return c.drainActiveCycles(source, forceMutable)
+}
+
+func (c *Coordinator) RunOnce(ctx context.Context, source string, forceMutable bool) error {
+	stop := context.AfterFunc(ctx, func() {
+		c.mu.Lock()
+		c.idleCond.Broadcast()
+		c.mu.Unlock()
+	})
+	defer stop()
+
+	c.mu.Lock()
+	for c.active && ctx.Err() == nil {
 		c.idleCond.Wait()
+	}
+	if err := ctx.Err(); err != nil {
+		c.mu.Unlock()
+		return err
 	}
 	c.active = true
 	c.mu.Unlock()
@@ -271,6 +288,21 @@ func (c *Coordinator) RunOnce(ctx context.Context, source string, forceMutable b
 	err := c.executeCycle(ctx, source, forceMutable)
 
 	c.mu.Lock()
+	if c.rerunPending && c.bgCtx.Err() == nil {
+		nextSource := c.rerunSource
+		if nextSource == "" {
+			nextSource = "webhook-rerun"
+		}
+		c.rerunPending = false
+		c.rerunSource = ""
+		c.wg.Add(1)
+		c.mu.Unlock()
+		go func() {
+			defer c.wg.Done()
+			_ = c.drainActiveCycles(nextSource, true)
+		}()
+		return err
+	}
 	c.active = false
 	c.idleCond.Broadcast()
 	c.mu.Unlock()

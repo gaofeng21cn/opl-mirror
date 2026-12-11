@@ -227,4 +227,95 @@ func TestConcurrentWorkerPoolPrewarmChannelPointersRenewalAndDebouncedWebhook(t 
 	if sumAfter.RunsTotal-runsBefore != 1 {
 		t.Fatalf("expected 5 rapid triggers to coalesce into 1 sweep, ran %d sweeps", sumAfter.RunsTotal-runsBefore)
 	}
+
+	// 5. Regression (SM-014): EnqueueAsync during active RunOnce drains rerunPending in background without deadlocking WaitIdle,
+	// and WaitIdle / RunOnce respect context cancellation cleanly without leaking waiters.
+	inRunOnce := make(chan struct{})
+	releaseRunOnce := make(chan struct{})
+	var blockOnce atomic.Bool
+	blockOnce.Store(true)
+
+	gateSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if blockOnce.CompareAndSwap(true, false) {
+			close(inRunOnce)
+			<-releaseRunOnce
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer gateSrv.Close()
+
+	gateCfg := config.File{
+		Schema: config.SchemaV2,
+		Prewarm: config.PrewarmConfig{
+			Workers: 1,
+			Tasks:   []config.PrewarmTaskSpec{{Kind: "static", Paths: []string{"/gate/item.json"}}},
+		},
+		Routes: []config.RouteSpec{{
+			ID:           "gate-raw",
+			Product:      "gate",
+			Kind:         config.KindRawTree,
+			Prefix:       "/gate/",
+			CachePrefix:  "gate",
+			UpstreamBase: gateSrv.URL,
+			ExactPaths:   []string{"item.json"},
+		}},
+	}
+	gateCC, err := config.Compile(gateCfg, "gate-test")
+	if err != nil {
+		t.Fatalf("Compile gateCfg failed: %v", err)
+	}
+	gateStore, err := cache.NewStore(t.TempDir(), cache.Options{HotMaxBytes: 4 * 1024 * 1024, HeavyMaxBytes: 4 * 1024 * 1024}, gateCC)
+	if err != nil {
+		t.Fatalf("NewStore gateStore failed: %v", err)
+	}
+	defer gateStore.Close()
+
+	gateCoord := prewarm.NewCoordinator(gateStore, router.New(gateStore), prewarm.Options{
+		Enabled:  false,
+		Debounce: 15 * time.Millisecond,
+		Workers:  1,
+	})
+	defer gateCoord.Stop()
+
+	runOnceDone := make(chan error, 1)
+	go func() {
+		runOnceDone <- gateCoord.RunOnce(context.Background(), "sync-caller", false)
+	}()
+	<-inRunOnce
+
+	queued, activeNow, _ := gateCoord.EnqueueAsync("webhook-during-runonce")
+	if !queued || !activeNow {
+		t.Fatalf("expected EnqueueAsync during RunOnce to report queued=true, active=true; got queued=%v active=%v", queued, activeNow)
+	}
+
+	shortCtx, shortCancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer shortCancel()
+	if err := gateCoord.WaitIdle(shortCtx); err == nil {
+		t.Fatal("expected WaitIdle with short timeout during active RunOnce to return context deadline error")
+	}
+	shortRunCtx, shortRunCancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer shortRunCancel()
+	if err := gateCoord.RunOnce(shortRunCtx, "cancelled-caller", false); err == nil {
+		t.Fatal("expected RunOnce with short timeout during active cycle to return context deadline error")
+	}
+
+	close(releaseRunOnce)
+	if err := <-runOnceDone; err != nil {
+		t.Fatalf("RunOnce failed: %v", err)
+	}
+
+	drainCtx, drainCancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer drainCancel()
+	if err := gateCoord.WaitIdle(drainCtx); err != nil {
+		t.Fatalf("WaitIdle deadlocked after RunOnce + EnqueueAsync: %v", err)
+	}
+	gateSum := gateCoord.SummarySnapshot()
+	if gateSum.RunsTotal != 2 {
+		t.Fatalf("expected RunOnce (1) + drained rerunPending (1) = 2 total runs, got %d", gateSum.RunsTotal)
+	}
+	if gateSum.LastTriggerSource != "webhook-during-runonce" {
+		t.Fatalf("expected last trigger source webhook-during-runonce, got %q", gateSum.LastTriggerSource)
+	}
 }
+
