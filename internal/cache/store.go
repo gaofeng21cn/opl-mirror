@@ -47,6 +47,9 @@ const (
 	lruTouchInterval                = 10 * time.Minute
 	prewarmHeavyBudgetPercent       = 84
 	defaultPrewarmLead              = 24 * time.Hour
+	metadataClientTimeout           = 30 * time.Second
+	defaultStreamIdleTimeout        = 45 * time.Second
+	maxBackgroundStreamWarms        = 4
 )
 
 var contentRangeTotalRe = regexp.MustCompile(`^bytes\s+[0-9]+-[0-9]+/([0-9]+)$`)
@@ -113,13 +116,18 @@ type cachedToken struct {
 
 type upstreamClientContextKey struct{}
 
+var errStreamReadStalled = errors.New("upstream stream read stalled")
+
 type Store struct {
-	cacheDir    string
-	opts        Options
-	startedAt   time.Time
-	client      *http.Client
-	noRedir     *http.Client
-	freeBytesFn func(string) (int64, error)
+	cacheDir          string
+	opts              Options
+	startedAt         time.Time
+	client            *http.Client
+	metaClient        *http.Client
+	noRedir           *http.Client
+	streamIdleTimeout time.Duration
+	bgWarmSem         chan struct{}
+	freeBytesFn       func(string) (int64, error)
 
 	cfgMu sync.RWMutex
 	cfg   *config.CompiledConfig
@@ -173,29 +181,41 @@ func NewStore(cacheDir string, opts Options, compiled *config.CompiledConfig) (*
 	}
 
 	transport := &http.Transport{
-		Proxy:                 http.ProxyFromEnvironment,
+		Proxy: http.ProxyFromEnvironment,
+		DialContext: (&net.Dialer{
+			Timeout:   10 * time.Second,
+			KeepAlive: 30 * time.Second,
+		}).DialContext,
+		ForceAttemptHTTP2:     true,
 		MaxIdleConns:          64,
+		MaxIdleConnsPerHost:   16,
 		IdleConnTimeout:       90 * time.Second,
-		TLSHandshakeTimeout:   15 * time.Second,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ResponseHeaderTimeout: 20 * time.Second,
 		ExpectContinueTimeout: 1 * time.Second,
 	}
 	var st *Store
+	redirectPolicy := func(req *http.Request, via []*http.Request) error {
+		if len(via) >= 10 {
+			return errors.New("too many redirects")
+		}
+		if len(via) > 0 {
+			sameHost := strings.EqualFold(req.URL.Host, via[0].URL.Host)
+			leftTrustedGH := st != nil && st.IsTrustedGitHubAPIURL(via[0].URL) && !st.IsTrustedGitHubAPIURL(req.URL)
+			if !sameHost || leftTrustedGH {
+				req.Header.Del("Authorization")
+			}
+		}
+		return nil
+	}
 	client := &http.Client{
-		Transport: transport,
-		Timeout:   20 * time.Minute,
-		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			if len(via) >= 10 {
-				return errors.New("too many redirects")
-			}
-			if len(via) > 0 {
-				sameHost := strings.EqualFold(req.URL.Host, via[0].URL.Host)
-				leftTrustedGH := st != nil && st.IsTrustedGitHubAPIURL(via[0].URL) && !st.IsTrustedGitHubAPIURL(req.URL)
-				if !sameHost || leftTrustedGH {
-					req.Header.Del("Authorization")
-				}
-			}
-			return nil
-		},
+		Transport:     transport,
+		CheckRedirect: redirectPolicy,
+	}
+	metaClient := &http.Client{
+		Transport:     transport,
+		Timeout:       metadataClientTimeout,
+		CheckRedirect: redirectPolicy,
 	}
 	noRedir := &http.Client{
 		Transport: transport,
@@ -206,22 +226,25 @@ func NewStore(cacheDir string, opts Options, compiled *config.CompiledConfig) (*
 	}
 	bgCtx, bgCancel := context.WithCancel(context.Background())
 	st = &Store{
-		cacheDir:       cacheDir,
-		opts:           opts,
-		startedAt:      time.Now().UTC(),
-		client:         client,
-		noRedir:        noRedir,
-		freeBytesFn:    opts.FreeBytesFn,
-		cfg:            compiled,
-		accelPrefix:    strings.TrimSpace(opts.AccelRedirectPrefix),
-		index:          make(map[string]indexedCacheEntry),
-		bgCtx:          bgCtx,
-		bgCancel:       bgCancel,
-		flights:        make(map[string]*flightResult),
-		tokens:         make(map[string]cachedToken),
-		redirects:      make(map[string]CachedRedirect),
-		inFlightWrites: make(map[string]int64),
-		diskByProduct:  make(map[string]telemetry.ProductDiskStats),
+		cacheDir:          cacheDir,
+		opts:              opts,
+		startedAt:         time.Now().UTC(),
+		client:            client,
+		metaClient:        metaClient,
+		noRedir:           noRedir,
+		streamIdleTimeout: defaultStreamIdleTimeout,
+		bgWarmSem:         make(chan struct{}, maxBackgroundStreamWarms),
+		freeBytesFn:       opts.FreeBytesFn,
+		cfg:               compiled,
+		accelPrefix:       strings.TrimSpace(opts.AccelRedirectPrefix),
+		index:             make(map[string]indexedCacheEntry),
+		bgCtx:             bgCtx,
+		bgCancel:          bgCancel,
+		flights:           make(map[string]*flightResult),
+		tokens:            make(map[string]cachedToken),
+		redirects:         make(map[string]CachedRedirect),
+		inFlightWrites:    make(map[string]int64),
+		diskByProduct:     make(map[string]telemetry.ProductDiskStats),
 	}
 	st.sweepOrphanTempFiles()
 	st.RecountAndEvict()
@@ -299,6 +322,48 @@ func (s *Store) UpstreamClient(ctx context.Context) *http.Client {
 		return client
 	}
 	return s.client
+}
+
+func (s *Store) MetadataClient(ctx context.Context) *http.Client {
+	if client, ok := ctx.Value(upstreamClientContextKey{}).(*http.Client); ok {
+		return client
+	}
+	if s.metaClient != nil {
+		return s.metaClient
+	}
+	return s.client
+}
+
+func (s *Store) SetStreamIdleTimeout(d time.Duration) {
+	s.mu.Lock()
+	s.streamIdleTimeout = d
+	s.mu.Unlock()
+}
+
+func (s *Store) getStreamIdleTimeout() time.Duration {
+	s.mu.Lock()
+	d := s.streamIdleTimeout
+	s.mu.Unlock()
+	if d <= 0 {
+		return defaultStreamIdleTimeout
+	}
+	return d
+}
+
+func (s *Store) openStreamIdleWatchdog(ctx context.Context) (context.Context, func(), func()) {
+	idle := s.getStreamIdleTimeout()
+	streamCtx, cancel := context.WithCancelCause(ctx)
+	timer := time.AfterFunc(idle, func() {
+		cancel(errStreamReadStalled)
+	})
+	touch := func() {
+		timer.Reset(idle)
+	}
+	stop := func() {
+		timer.Stop()
+		cancel(nil)
+	}
+	return streamCtx, touch, stop
 }
 
 func IsLargeReleaseAsset(asset string) bool {
@@ -560,7 +625,7 @@ func (s *Store) acquireGHCRToken(ctx context.Context, upstreamBase, fullRepo str
 	if err != nil {
 		return "", err
 	}
-	resp, err := s.client.Do(req)
+	resp, err := s.MetadataClient(ctx).Do(req)
 	if err != nil {
 		return "", err
 	}
@@ -656,7 +721,7 @@ func (s *Store) FetchSmallJSON(ctx context.Context, targetURL string, out any) e
 	if req.Header.Get("Accept") == "" {
 		req.Header.Set("Accept", "application/json")
 	}
-	client := s.UpstreamClient(ctx)
+	client := s.MetadataClient(ctx)
 	resp, err := client.Do(req)
 	if err == nil && usedGHAuth && resp.StatusCode == http.StatusUnauthorized {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
@@ -1349,6 +1414,41 @@ func (s *Store) ServeCachedBuffered(w http.ResponseWriter, r *http.Request, req 
 	providers.WriteJSONError(w, http.StatusBadGateway, "upstream_failed", err.Error())
 }
 
+func (s *Store) PreReserveStreamWarm(cacheKey string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, active := s.inFlightWrites[cacheKey]; active {
+		return false
+	}
+	s.inFlightWrites[cacheKey] = 0
+	return true
+}
+
+func (s *Store) UpgradeReservedStreamWrite(cacheKey string, contentLen int64) (claimed bool, reserve int64, bypassReason string) {
+	if contentLen > MaxStreamCacheFileBytes {
+		return false, 0, "BYPASS-LARGE"
+	}
+	if !s.HasFreeDiskFor(contentLen) {
+		return false, 0, "BYPASS-LOW-DISK"
+	}
+	reserve = contentLen
+	if reserve < 0 {
+		reserve = 0
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	prev, active := s.inFlightWrites[cacheKey]
+	if !active {
+		return false, 0, "BYPASS-UNRESERVED"
+	}
+	if s.inFlightTmpBytes-prev+reserve > MaxInFlightTmpBytes {
+		return false, 0, "BYPASS-TMP-CAP"
+	}
+	s.inFlightWrites[cacheKey] = reserve
+	s.inFlightTmpBytes = s.inFlightTmpBytes - prev + reserve
+	return true, reserve, ""
+}
+
 func (s *Store) ClaimStreamWrite(cacheKey string, contentLen int64) (claimed bool, reserve int64, bypassReason string) {
 	if contentLen > MaxStreamCacheFileBytes {
 		return false, 0, "BYPASS-LARGE"
@@ -1375,9 +1475,13 @@ func (s *Store) ClaimStreamWrite(cacheKey string, contentLen int64) (claimed boo
 
 func (s *Store) ReleaseStreamWrite(cacheKey string, reserve int64) {
 	s.mu.Lock()
-	if _, ok := s.inFlightWrites[cacheKey]; ok {
+	if recorded, ok := s.inFlightWrites[cacheKey]; ok {
 		delete(s.inFlightWrites, cacheKey)
-		s.inFlightTmpBytes -= reserve
+		if reserve > recorded {
+			s.inFlightTmpBytes -= reserve
+		} else {
+			s.inFlightTmpBytes -= recorded
+		}
 		if s.inFlightTmpBytes < 0 {
 			s.inFlightTmpBytes = 0
 		}
@@ -1430,7 +1534,9 @@ func (s *Store) ServeCachedStreamOrRange(w http.ResponseWriter, r *http.Request,
 		return
 	}
 
-	resp, err := s.OpenUpstream(r.Context(), req.UpstreamURL, req.FullRepo, "", nil)
+	streamCtx, touchIdle, stopIdle := s.openStreamIdleWatchdog(r.Context())
+	defer stopIdle()
+	resp, err := s.OpenUpstream(streamCtx, req.UpstreamURL, req.FullRepo, "", nil)
 	if err != nil {
 		providers.WriteJSONError(w, http.StatusBadGateway, "upstream_failed", err.Error())
 		return
@@ -1518,6 +1624,7 @@ func (s *Store) ServeCachedStreamOrRange(w http.ResponseWriter, r *http.Request,
 	for {
 		n, readErr := resp.Body.Read(buf)
 		if n > 0 {
+			touchIdle()
 			chunk := buf[:n]
 			if _, werr := w.Write(chunk); werr != nil {
 				return
@@ -1634,19 +1741,26 @@ func (s *Store) streamRangePassthrough(w http.ResponseWriter, r *http.Request, u
 }
 
 func (s *Store) triggerBackgroundStreamWarm(requestCtx context.Context, dataPath string, req providers.StreamRequest) {
-	s.mu.Lock()
-	_, active := s.inFlightWrites[req.CacheKey]
-	s.mu.Unlock()
-	if active {
-		return
-	}
 	if _, _, fresh, _ := s.ReadFreshOrStale(req.CacheKey); fresh {
 		return
 	}
+	if !s.PreReserveStreamWarm(req.CacheKey) {
+		return
+	}
+	select {
+	case s.bgWarmSem <- struct{}{}:
+	default:
+		s.ReleaseStreamWrite(req.CacheKey, 0)
+		return
+	}
 	client := s.UpstreamClient(requestCtx)
-	s.SubmitBackground(func(bg context.Context) {
-		ctx, cancel := context.WithTimeout(bg, 20*time.Minute)
-		defer cancel()
+	submitted := s.SubmitBackground(func(bg context.Context) {
+		defer func() { <-s.bgWarmSem }()
+		reserved := int64(0)
+		defer func() { s.ReleaseStreamWrite(req.CacheKey, reserved) }()
+
+		ctx, touchIdle, stopIdle := s.openStreamIdleWatchdog(bg)
+		defer stopIdle()
 		if client != s.client {
 			ctx = s.WithUpstreamClient(ctx, client)
 		}
@@ -1662,11 +1776,11 @@ func (s *Store) triggerBackgroundStreamWarm(requestCtx context.Context, dataPath
 			return
 		}
 		contentLen := resp.ContentLength
-		claimed, reserved, _ := s.ClaimStreamWrite(req.CacheKey, contentLen)
+		claimed, upgraded, _ := s.UpgradeReservedStreamWrite(req.CacheKey, contentLen)
 		if !claimed {
 			return
 		}
-		defer s.ReleaseStreamWrite(req.CacheKey, reserved)
+		reserved = upgraded
 		if err := os.MkdirAll(filepath.Dir(dataPath), 0o750); err != nil {
 			return
 		}
@@ -1691,6 +1805,7 @@ func (s *Store) triggerBackgroundStreamWarm(requestCtx context.Context, dataPath
 		for {
 			n, readErr := resp.Body.Read(buf)
 			if n > 0 {
+				touchIdle()
 				if written+int64(n) > MaxStreamCacheFileBytes {
 					return
 				}
@@ -1733,6 +1848,10 @@ func (s *Store) triggerBackgroundStreamWarm(requestCtx context.Context, dataPath
 			cleanupTmp = false
 		}
 	})
+	if !submitted {
+		<-s.bgWarmSem
+		s.ReleaseStreamWrite(req.CacheKey, 0)
+	}
 }
 
 func (s *Store) DiskSnapshot() (totalBytes, hotBytes, heavyBytes int64, files int, avail int64, lowFS bool, byProduct map[string]telemetry.ProductDiskStats) {
