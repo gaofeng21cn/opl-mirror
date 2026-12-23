@@ -115,11 +115,11 @@ func TestSE013StreamIdleWatchdogAbortsStalledReadButAllowsActiveTransfer(t *test
 	st.SetStreamIdleTimeout(80 * time.Millisecond)
 
 	tr, ok := st.BaseHTTPClient().Transport.(*http.Transport)
-	if !ok || tr.ResponseHeaderTimeout != 20*time.Second || tr.TLSHandshakeTimeout != 10*time.Second {
+	if !ok || tr.ResponseHeaderTimeout != 30*time.Second || tr.TLSHandshakeTimeout != 10*time.Second {
 		t.Fatalf("unexpected transport deadlines: %+v", tr)
 	}
 	if st.MetadataClient(context.Background()).Timeout != metadataClientTimeout {
-		t.Fatalf("expected 30s metadata client timeout, got %v", st.MetadataClient(context.Background()).Timeout)
+		t.Fatalf("expected 35s metadata client timeout, got %v", st.MetadataClient(context.Background()).Timeout)
 	}
 
 	unblockStall := make(chan struct{})

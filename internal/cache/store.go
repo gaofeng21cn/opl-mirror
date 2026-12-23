@@ -47,7 +47,7 @@ const (
 	lruTouchInterval                = 10 * time.Minute
 	prewarmHeavyBudgetPercent       = 84
 	defaultPrewarmLead              = 24 * time.Hour
-	metadataClientTimeout           = 30 * time.Second
+	metadataClientTimeout           = 35 * time.Second
 	defaultStreamIdleTimeout        = 45 * time.Second
 	maxBackgroundStreamWarms        = 4
 )
@@ -191,7 +191,7 @@ func NewStore(cacheDir string, opts Options, compiled *config.CompiledConfig) (*
 		MaxIdleConnsPerHost:   16,
 		IdleConnTimeout:       90 * time.Second,
 		TLSHandshakeTimeout:   10 * time.Second,
-		ResponseHeaderTimeout: 20 * time.Second,
+		ResponseHeaderTimeout: 30 * time.Second,
 		ExpectContinueTimeout: 1 * time.Second,
 	}
 	var st *Store

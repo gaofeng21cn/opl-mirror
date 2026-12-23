@@ -363,3 +363,74 @@ func TestDirectDownloadMultiTrackAtomFallback(t *testing.T) {
 		t.Fatalf("expected fallback redirect to macos-stable DMG, got code=%d loc=%q body=%s", rec.Code, rec.Header().Get("Location"), rec.Body.String())
 	}
 }
+
+func TestTemplateRouteImmutableRegexUsesImmutableTTL(t *testing.T) {
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/x-gzip")
+		_, _ = w.Write([]byte("tarball-payload"))
+	}))
+	defer up.Close()
+
+	cfg := config.File{
+		Schema: config.SchemaV2,
+		Routes: []config.RouteSpec{
+			{
+				ID:                  "source-archive",
+				Product:             "acme-cli",
+				Kind:                config.KindTemplate,
+				Match:               `^/archive/(?P<ref>[0-9a-f]{40}|main)\.tar\.gz$`,
+				Upstream:            up.URL + "/acme/cli/archive/${ref}.tar.gz",
+				CacheKey:            "archive/${ref}.tar.gz",
+				CachePrefix:         "archive",
+				Mode:                "stream",
+				TTLSeconds:          120,
+				Immutable:           false,
+				ImmutableRegex:      `^/archive/[0-9a-f]{40}\.tar\.gz$`,
+				ImmutableTTLSeconds: 2592000,
+				Tier:                "hot",
+			},
+		},
+	}
+
+	cc, err := config.Compile(cfg, "template-immutable-ttl-test")
+	if err != nil {
+		t.Fatalf("Compile failed: %v", err)
+	}
+	st, err := cache.NewStore(t.TempDir(), cache.Options{
+		HotMaxBytes:   8 * 1024 * 1024,
+		HeavyMaxBytes: 16 * 1024 * 1024,
+	}, cc)
+	if err != nil {
+		t.Fatalf("NewStore failed: %v", err)
+	}
+	defer st.Close()
+	rt := router.New(st)
+
+	sha := "0123456789abcdef0123456789abcdef01234567"
+	for _, tc := range []struct {
+		urlPath       string
+		relKey        string
+		wantImmutable bool
+		wantTTL       int64
+	}{
+		{"/archive/" + sha + ".tar.gz", "archive/" + sha + ".tar.gz", true, 2592000},
+		{"/archive/main.tar.gz", "archive/main.tar.gz", false, 120},
+	} {
+		req := httptest.NewRequest(http.MethodGet, tc.urlPath, nil)
+		rec := httptest.NewRecorder()
+		if !rt.ServeRoute(cc, rec, req) {
+			t.Fatalf("expected ServeRoute to match %s", tc.urlPath)
+		}
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s returned HTTP %d: %s", tc.urlPath, rec.Code, rec.Body.String())
+		}
+		_, meta, fresh, _ := st.ReadFreshOrStale(tc.relKey)
+		if !fresh {
+			t.Fatalf("expected %s to be cached fresh", tc.relKey)
+		}
+		if meta.Immutable != tc.wantImmutable || meta.TTLSeconds != tc.wantTTL {
+			t.Fatalf("%s meta mismatch: got immutable=%v ttl=%d, want immutable=%v ttl=%d",
+				tc.relKey, meta.Immutable, meta.TTLSeconds, tc.wantImmutable, tc.wantTTL)
+		}
+	}
+}

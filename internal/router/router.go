@@ -564,6 +564,13 @@ func (rt *Router) serveTemplateRoute(cc *config.CompiledConfig, w http.ResponseW
 	cacheKey := filepath.FromSlash(path.Clean(config.ExpandTemplate(spec.CacheKey, vars)))
 	immutable := spec.Immutable || (cr.ImmutableRegex != nil && cr.ImmutableRegex.MatchString(cleanPath))
 	ttlSec := spec.TTLSeconds
+	if immutable {
+		if spec.ImmutableTTLSeconds > 0 {
+			ttlSec = spec.ImmutableTTLSeconds
+		} else if !spec.Immutable {
+			ttlSec = int64(cache.HeavyBinaryTTL.Seconds())
+		}
+	}
 	if ttlSec <= 0 {
 		if immutable {
 			ttlSec = int64(cache.HeavyBinaryTTL.Seconds())

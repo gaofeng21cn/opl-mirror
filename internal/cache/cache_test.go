@@ -201,3 +201,90 @@ func TestGitHubToken401FailOpenFallbackToAnonymous(t *testing.T) {
 		t.Fatalf("unexpected GitHub auth snapshot: %+v", snap)
 	}
 }
+
+func TestVersionPruningIsolatesMultiPlatformReleaseTracks(t *testing.T) {
+	dir := t.TempDir()
+	httpsExample := config.DefaultHTTPSOrigin("example.org")
+	cfg := config.File{
+		Schema: config.SchemaV2,
+		Routes: []config.RouteSpec{
+			{
+				ID:           "multi-rel",
+				Product:      "multi",
+				Kind:         config.KindGitHubRelease,
+				Prefix:       "/multi-releases/",
+				CachePrefix:  "multi-releases",
+				UpstreamBase: httpsExample + "/acme/multi/releases",
+				TagRegex:     `^v[0-9]+\.[0-9]+\.[0-9]+$`,
+			},
+		},
+	}
+	cc, err := config.Compile(cfg, "multi-track-prune-test")
+	if err != nil {
+		t.Fatalf("Compile failed: %v", err)
+	}
+	st, err := NewStore(dir, Options{
+		HotMaxBytes:   16 * 1024 * 1024,
+		HeavyMaxBytes: 64 * 1024 * 1024,
+		KeepVersions:  2,
+	}, cc)
+	if err != nil {
+		t.Fatalf("NewStore failed: %v", err)
+	}
+	defer st.Close()
+
+	now := time.Now().Unix()
+	commit := func(ver, asset string) {
+		relKey := filepath.Join("multi-releases", ver, asset)
+		body := []byte("payload-" + ver + "-" + asset)
+		if err := st.CommitBytes(relKey, body, providers.EntryMeta{
+			ContentType: "application/octet-stream",
+			Tier:        "heavy",
+			CachedAt:    now,
+			TTLSeconds:  86400,
+			Immutable:   true,
+			Size:        int64(len(body)),
+		}); err != nil {
+			t.Fatalf("CommitBytes(%s) failed: %v", relKey, err)
+		}
+	}
+
+	commit("v1.1.1", "Acme-macos-arm64.dmg")
+	commit("v1.4.1", "acme-1.4.1.apk")
+	commit("v1.4.1", "acme_1.4.1_all.ipk")
+	commit("v1.4.2", "acme-1.4.2.apk")
+	commit("v1.4.2", "acme_1.4.2_all.ipk")
+	st.WaitBackground()
+	st.RecountAndEvict()
+
+	for _, kept := range []string{
+		filepath.Join("multi-releases", "v1.1.1", "Acme-macos-arm64.dmg"),
+		filepath.Join("multi-releases", "v1.4.1", "acme-1.4.1.apk"),
+		filepath.Join("multi-releases", "v1.4.2", "acme-1.4.2.apk"),
+		filepath.Join("multi-releases", "v1.4.1", "acme_1.4.1_all.ipk"),
+		filepath.Join("multi-releases", "v1.4.2", "acme_1.4.2_all.ipk"),
+	} {
+		if _, _, fresh, _ := st.ReadFreshOrStale(kept); !fresh {
+			t.Errorf("expected %s to remain cached across platform tracks", kept)
+		}
+	}
+
+	commit("v1.2.0", "Acme-macos-arm64.dmg")
+	commit("v1.3.0", "Acme-macos-arm64.dmg")
+	st.WaitBackground()
+	st.RecountAndEvict()
+
+	if _, _, fresh, _ := st.ReadFreshOrStale(filepath.Join("multi-releases", "v1.1.1", "Acme-macos-arm64.dmg")); fresh {
+		t.Errorf("expected older macOS DMG v1.1.1 to be pruned once v1.2.0 and v1.3.0 exist")
+	}
+	for _, kept := range []string{
+		filepath.Join("multi-releases", "v1.2.0", "Acme-macos-arm64.dmg"),
+		filepath.Join("multi-releases", "v1.3.0", "Acme-macos-arm64.dmg"),
+		filepath.Join("multi-releases", "v1.4.2", "acme-1.4.2.apk"),
+		filepath.Join("multi-releases", "v1.4.2", "acme_1.4.2_all.ipk"),
+	} {
+		if _, _, fresh, _ := st.ReadFreshOrStale(kept); !fresh {
+			t.Errorf("expected %s to be retained", kept)
+		}
+	}
+}

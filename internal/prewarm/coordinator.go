@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"math/rand/v2"
 	"net"
 	"net/http"
 	"net/url"
@@ -24,10 +25,13 @@ import (
 )
 
 const (
-	DefaultInterval = 15 * time.Minute
-	DefaultLead     = 24 * time.Hour
-	DefaultDebounce = 8 * time.Second
-	DefaultWorkers  = 4
+	DefaultInterval       = 15 * time.Minute
+	DefaultLead           = 24 * time.Hour
+	DefaultDebounce       = 8 * time.Second
+	DefaultWorkers        = 4
+	DefaultMaxRetries     = 2
+	DefaultRetryBaseDelay = 500 * time.Millisecond
+	maxPrewarmErrBufBytes = 512
 )
 
 type Options struct {
@@ -37,6 +41,8 @@ type Options struct {
 	Debounce       time.Duration
 	Token          string
 	Workers        int
+	MaxRetries     int
+	RetryBaseDelay time.Duration
 	UpstreamClient *http.Client
 }
 
@@ -89,6 +95,14 @@ func NewCoordinator(store *cache.Store, rt *router.Router, opts Options) *Coordi
 	}
 	if opts.Workers <= 0 {
 		opts.Workers = DefaultWorkers
+	}
+	if opts.MaxRetries < 0 {
+		opts.MaxRetries = 0
+	} else if opts.MaxRetries == 0 {
+		opts.MaxRetries = DefaultMaxRetries
+	}
+	if opts.RetryBaseDelay <= 0 {
+		opts.RetryBaseDelay = DefaultRetryBaseDelay
 	}
 	bgCtx, bgCancel := context.WithCancel(context.Background())
 	c := &Coordinator{
@@ -313,6 +327,7 @@ type prewarmCaptureWriter struct {
 	header  http.Header
 	status  int
 	written int64
+	errBuf  []byte
 }
 
 func newPrewarmCaptureWriter() *prewarmCaptureWriter {
@@ -331,8 +346,51 @@ func (pw *prewarmCaptureWriter) Write(p []byte) (int, error) {
 	if pw.status == 0 {
 		pw.status = http.StatusOK
 	}
+	if pw.status >= 400 && len(pw.errBuf) < maxPrewarmErrBufBytes {
+		rem := maxPrewarmErrBufBytes - len(pw.errBuf)
+		if len(p) < rem {
+			rem = len(p)
+		}
+		pw.errBuf = append(pw.errBuf, p[:rem]...)
+	}
 	pw.written += int64(len(p))
 	return len(p), nil
+}
+
+func extractPrewarmErrorDetail(raw []byte) string {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" {
+		return ""
+	}
+	var detail string
+	var obj struct {
+		Error   string `json:"error"`
+		Message string `json:"message"`
+	}
+	if json.Unmarshal(raw, &obj) == nil && (obj.Error != "" || obj.Message != "") {
+		switch {
+		case obj.Error != "" && obj.Message != "":
+			detail = obj.Error + ": " + obj.Message
+		case obj.Message != "":
+			detail = obj.Message
+		default:
+			detail = obj.Error
+		}
+	} else {
+		detail = trimmed
+	}
+	detail = strings.Join(strings.Fields(detail), " ")
+	runes := []rune(detail)
+	if len(runes) > 160 {
+		detail = string(runes[:160])
+	}
+	return detail
+}
+
+func isRetryablePrewarmStatus(status int) bool {
+	return status == http.StatusBadGateway ||
+		status == http.StatusServiceUnavailable ||
+		status == http.StatusGatewayTimeout
 }
 
 type targetOutcome struct {
@@ -342,7 +400,7 @@ type targetOutcome struct {
 	errMsg       string
 }
 
-func (c *Coordinator) warmSinglePath(ctx context.Context, cc *config.CompiledConfig, target providers.PrewarmTarget, forceMutable bool) targetOutcome {
+func (c *Coordinator) warmSinglePathOnce(ctx context.Context, cc *config.CompiledConfig, target providers.PrewarmTarget, forceMutable bool) targetOutcome {
 	reqCtx := cache.WithPrewarmOptions(ctx, cache.PrewarmReqOpts{
 		Lead:         c.opts.Lead,
 		ForceRefresh: forceMutable || target.ForceMutable,
@@ -371,10 +429,14 @@ func (c *Coordinator) warmSinglePath(ctx context.Context, cc *config.CompiledCon
 		if target.Optional && pw.status == http.StatusNotFound {
 			return targetOutcome{action: "SKIPPED", status: pw.status}
 		}
+		errMsg := fmt.Sprintf("%s returned HTTP %d", target.CleanPath, pw.status)
+		if detail := extractPrewarmErrorDetail(pw.errBuf); detail != "" {
+			errMsg = fmt.Sprintf("%s (%s)", errMsg, detail)
+		}
 		return targetOutcome{
 			action: action,
 			status: pw.status,
-			errMsg: fmt.Sprintf("%s returned HTTP %d", target.CleanPath, pw.status),
+			errMsg: errMsg,
 		}
 	}
 	return targetOutcome{
@@ -382,6 +444,36 @@ func (c *Coordinator) warmSinglePath(ctx context.Context, cc *config.CompiledCon
 		status:       pw.status,
 		bytesFetched: pw.written,
 	}
+}
+
+func (c *Coordinator) warmSinglePath(ctx context.Context, cc *config.CompiledConfig, target providers.PrewarmTarget, forceMutable bool) targetOutcome {
+	maxRetries := c.opts.MaxRetries
+	if maxRetries < 0 {
+		maxRetries = 0
+	}
+	baseDelay := c.opts.RetryBaseDelay
+	if baseDelay <= 0 {
+		baseDelay = DefaultRetryBaseDelay
+	}
+	var out targetOutcome
+	for attempt := 0; attempt <= maxRetries; attempt++ {
+		out = c.warmSinglePathOnce(ctx, cc, target, forceMutable)
+		if out.errMsg == "" || !isRetryablePrewarmStatus(out.status) || attempt == maxRetries || ctx.Err() != nil {
+			return out
+		}
+		delay := baseDelay * time.Duration(1<<attempt)
+		if half := delay / 2; half > 0 {
+			delay += time.Duration(rand.Int64N(int64(half)))
+		}
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return out
+		case <-timer.C:
+		}
+	}
+	return out
 }
 
 func (c *Coordinator) executeCycle(parentCtx context.Context, source string, forceMutable bool) error {

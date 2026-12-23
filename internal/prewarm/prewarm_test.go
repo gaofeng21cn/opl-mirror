@@ -318,3 +318,101 @@ func TestConcurrentWorkerPoolPrewarmChannelPointersRenewalAndDebouncedWebhook(t 
 		t.Fatalf("expected last trigger source webhook-during-runonce, got %q", gateSum.LastTriggerSource)
 	}
 }
+
+func TestPrewarmTransient502RetryAndErrorDetailCapture(t *testing.T) {
+	var flakyCalls atomic.Int32
+	var hardFailCalls atomic.Int32
+	var notFoundCalls atomic.Int32
+
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/flaky.json":
+			if flakyCalls.Add(1) <= 2 {
+				w.WriteHeader(http.StatusBadGateway)
+				_, _ = w.Write([]byte("upstream reset"))
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		case "/always-502.json":
+			hardFailCalls.Add(1)
+			w.WriteHeader(http.StatusBadGateway)
+			_, _ = w.Write([]byte("edge origin timeout"))
+		case "/missing.json":
+			notFoundCalls.Add(1)
+			http.NotFound(w, r)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer up.Close()
+
+	makeCoord := func(t *testing.T, staticPath string) (*prewarm.Coordinator, func()) {
+		t.Helper()
+		cfg := config.File{
+			Schema: config.SchemaV2,
+			Prewarm: config.PrewarmConfig{
+				Workers: 1,
+				Tasks:   []config.PrewarmTaskSpec{{Kind: "static", Paths: []string{staticPath}}},
+			},
+			Routes: []config.RouteSpec{{
+				ID:           "retry-raw",
+				Product:      "retry",
+				Kind:         config.KindRawTree,
+				Prefix:       "/raw/",
+				CachePrefix:  "raw",
+				UpstreamBase: up.URL,
+				ExactPaths:   []string{"flaky.json", "always-502.json", "missing.json"},
+			}},
+		}
+		cc, err := config.Compile(cfg, "retry-test")
+		if err != nil {
+			t.Fatalf("Compile failed: %v", err)
+		}
+		st, err := cache.NewStore(t.TempDir(), cache.Options{HotMaxBytes: 4 * 1024 * 1024}, cc)
+		if err != nil {
+			t.Fatalf("NewStore failed: %v", err)
+		}
+		coord := prewarm.NewCoordinator(st, router.New(st), prewarm.Options{
+			Enabled:        false,
+			Workers:        1,
+			MaxRetries:     2,
+			RetryBaseDelay: 10 * time.Millisecond,
+		})
+		return coord, func() {
+			coord.Stop()
+			st.Close()
+		}
+	}
+
+	c1, cleanup1 := makeCoord(t, "/raw/flaky.json")
+	defer cleanup1()
+	if err := c1.RunOnce(context.Background(), "flaky-test", false); err != nil {
+		t.Fatalf("expected transient 502 to recover via retry, got err=%v", err)
+	}
+	if sum := c1.SummarySnapshot(); sum.FailedTargets != 0 || flakyCalls.Load() != 3 {
+		t.Fatalf("expected 3 attempts and 0 failures for flaky target, got calls=%d sum=%+v", flakyCalls.Load(), sum)
+	}
+
+	c2, cleanup2 := makeCoord(t, "/raw/always-502.json")
+	defer cleanup2()
+	if err := c2.RunOnce(context.Background(), "hard-fail-test", false); err == nil {
+		t.Fatal("expected persistent 502 to fail after retries")
+	}
+	sum2 := c2.SummarySnapshot()
+	if hardFailCalls.Load() != 3 || sum2.FailedTargets != 1 {
+		t.Fatalf("expected 3 attempts and 1 failure for always-502, got calls=%d sum=%+v", hardFailCalls.Load(), sum2)
+	}
+	if !strings.Contains(sum2.LastError, "upstream status 502") {
+		t.Fatalf("expected LastError to capture JSON error detail, got %q", sum2.LastError)
+	}
+
+	c3, cleanup3 := makeCoord(t, "/raw/missing.json")
+	defer cleanup3()
+	if err := c3.RunOnce(context.Background(), "not-found-test", false); err == nil {
+		t.Fatal("expected 404 target to fail")
+	}
+	if notFoundCalls.Load() != 1 {
+		t.Fatalf("expected 404 not to be retried, got calls=%d", notFoundCalls.Load())
+	}
+}

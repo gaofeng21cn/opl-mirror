@@ -222,6 +222,24 @@ func classifyRuntimeDepsSubpath(rtpfx string, rparts []string) (string, string) 
 	return "", ""
 }
 
+func releaseAssetTrack(asset string) string {
+	lu := strings.ToLower(strings.TrimSpace(asset))
+	switch {
+	case strings.HasSuffix(lu, ".dmg") || strings.HasSuffix(lu, ".pkg") || strings.HasSuffix(lu, ".delta"):
+		return "macos"
+	case strings.HasSuffix(lu, ".exe") || strings.HasSuffix(lu, ".msi") || strings.HasSuffix(lu, ".msix"):
+		return "windows"
+	case strings.HasSuffix(lu, ".appimage") || strings.HasSuffix(lu, ".deb") || strings.HasSuffix(lu, ".rpm"):
+		return "linux"
+	case strings.HasSuffix(lu, ".ipk"):
+		return "ipk"
+	case strings.HasSuffix(lu, ".apk"):
+		return "apk"
+	default:
+		return "default"
+	}
+}
+
 func ClassifyVersionedFamily(rt *config.CompiledConfig, relKey string) (family, version string, heavyPrerelease bool, calverMaxMajor int) {
 	slash := strings.TrimPrefix(filepath.ToSlash(relKey), "/")
 	parts := strings.Split(slash, "/")
@@ -240,7 +258,13 @@ func ClassifyVersionedFamily(rt *config.CompiledConfig, relKey string) (family, 
 					}
 					subTrack, _ := splitSubTrackTag(tag)
 					sv := parseLooseSemver(tag)
-					return "rel:" + pfx + ":" + subTrack, tag, sv.valid && sv.prerelease != "", calCap
+					fam := "rel:" + pfx + ":" + subTrack
+					if subTrack == "default" {
+						if track := releaseAssetTrack(rest[len(rest)-1]); track != "default" {
+							fam += ":" + track
+						}
+					}
+					return fam, tag, sv.valid && sv.prerelease != "", calCap
 				}
 			}
 		}
@@ -290,7 +314,13 @@ func ClassifyVersionedFamily(rt *config.CompiledConfig, relKey string) (family, 
 	if (top == "releases" || strings.HasSuffix(top, "-releases")) && len(parts) >= 3 && !isRollingVersionLabel(parts[1]) {
 		subTrack, _ := splitSubTrackTag(parts[1])
 		sv := parseLooseSemver(parts[1])
-		return "rel:" + top + ":" + subTrack, parts[1], sv.valid && sv.prerelease != "", 0
+		fam := "rel:" + top + ":" + subTrack
+		if subTrack == "default" {
+			if track := releaseAssetTrack(parts[len(parts)-1]); track != "default" {
+				fam += ":" + track
+			}
+		}
+		return fam, parts[1], sv.valid && sv.prerelease != "", 0
 	}
 	if strings.HasSuffix(parts[len(parts)-1], ".tgz") {
 		if pm := pkgTarballVersionRe.FindStringSubmatch(parts[len(parts)-1]); pm != nil {
