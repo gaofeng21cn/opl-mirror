@@ -1,9 +1,11 @@
 package cache
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"sync/atomic"
 	"testing"
@@ -286,5 +288,171 @@ func TestVersionPruningIsolatesMultiPlatformReleaseTracks(t *testing.T) {
 		if _, _, fresh, _ := st.ReadFreshOrStale(kept); !fresh {
 			t.Errorf("expected %s to be retained", kept)
 		}
+	}
+}
+
+func TestPrewarmAnd304RenewalSyncRouteTTLPolicyAndStreamETag(t *testing.T) {
+	var streamGETs atomic.Int32
+	var streamHEADs atomic.Int32
+	var buf304Hits atomic.Int32
+
+	streamPayload := []byte("chunked-stream-archive-payload")
+	const streamETag = `"stream-etag-abc123"`
+	const bufETag = `"buf-etag-v1"`
+
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/stream-chunked.tar.gz":
+			if r.Method == http.MethodHead {
+				streamHEADs.Add(1)
+				w.Header().Set("Content-Type", "application/x-gzip")
+				w.Header().Set("ETag", streamETag)
+				w.WriteHeader(http.StatusOK)
+				return
+			}
+			streamGETs.Add(1)
+			w.Header().Set("Content-Type", "application/x-gzip")
+			w.Header().Set("ETag", streamETag)
+			// Force chunked encoding (unknown Content-Length) so HEAD must match ETag.
+			w.WriteHeader(http.StatusOK)
+			fl, _ := w.(http.Flusher)
+			_, _ = w.Write(streamPayload[:10])
+			if fl != nil {
+				fl.Flush()
+			}
+			_, _ = w.Write(streamPayload[10:])
+		case "/mutable.json":
+			if r.Header.Get("If-None-Match") == bufETag {
+				buf304Hits.Add(1)
+				w.WriteHeader(http.StatusNotModified)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("ETag", bufETag)
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer up.Close()
+
+	dir := t.TempDir()
+	cc := compileTestCacheConfig(t, "", true)
+	st, err := NewStore(dir, Options{
+		HotMaxBytes:   16 * 1024 * 1024,
+		HeavyMaxBytes: 64 * 1024 * 1024,
+		KeepVersions:  2,
+	}, cc)
+	if err != nil {
+		t.Fatalf("NewStore failed: %v", err)
+	}
+	defer st.Close()
+
+	// 1. Stale TTL policy (120s) on a freshly cached immutable item is synced in-place to 30d without advancing CachedAt or refetching.
+	oldKey := filepath.Join("archive", "deadbeef.tar.gz")
+	origCachedAt := time.Now().Add(-30 * time.Second).Unix()
+	if err := st.CommitBytes(oldKey, []byte("archive-bytes"), providers.EntryMeta{
+		ContentType: "application/x-gzip",
+		Tier:        "hot",
+		CachedAt:    origCachedAt,
+		TTLSeconds:  120,
+		Immutable:   true,
+		Size:        int64(len("archive-bytes")),
+	}); err != nil {
+		t.Fatalf("CommitBytes failed: %v", err)
+	}
+	oldDataPath := filepath.Join(dir, oldKey)
+	origMod := time.Now().Add(-15 * time.Minute).Truncate(time.Second)
+	if err := os.Chtimes(oldDataPath, origMod, origMod); err != nil {
+		t.Fatal(err)
+	}
+	pwReq := httptest.NewRequest(http.MethodGet, "/archive/deadbeef.tar.gz", nil).WithContext(
+		WithPrewarmOptions(context.Background(), PrewarmReqOpts{Lead: 24 * time.Hour}),
+	)
+	pwRec := httptest.NewRecorder()
+	st.ServeCachedStreamOrRange(pwRec, pwReq, providers.StreamRequest{
+		CacheKey:    oldKey,
+		UpstreamURL: up.URL + "/stream-chunked.tar.gz",
+		TTL:         30 * 24 * time.Hour,
+		Immutable:   true,
+	})
+	if pwRec.Header().Get("X-Prewarm-Action") != "RENEWED" {
+		t.Fatalf("expected X-Prewarm-Action=RENEWED for in-place policy sync, got %q", pwRec.Header().Get("X-Prewarm-Action"))
+	}
+	if streamGETs.Load() != 0 || streamHEADs.Load() != 0 {
+		t.Fatalf("expected zero upstream calls during in-place policy sync, got GET=%d HEAD=%d", streamGETs.Load(), streamHEADs.Load())
+	}
+	_, syncedMeta, fresh, _ := st.ReadFreshOrStale(oldKey)
+	if !fresh || syncedMeta.TTLSeconds != 2592000 || syncedMeta.CachedAt != origCachedAt {
+		t.Fatalf("unexpected synced meta: fresh=%v meta=%+v origCachedAt=%d", fresh, syncedMeta, origCachedAt)
+	}
+	if info, serr := os.Stat(oldDataPath); serr != nil || !info.ModTime().Equal(origMod) {
+		t.Fatalf("expected data file mtime preserved (%v), got %v err=%v", origMod, info.ModTime(), serr)
+	}
+
+	// 2. Chunked stream persists ETag on write and renews via 0-byte HEAD when nearing expiry.
+	streamKey := filepath.Join("archive", "chunked.tar.gz")
+	getReq := httptest.NewRequest(http.MethodGet, "/archive/chunked.tar.gz", nil)
+	getRec := httptest.NewRecorder()
+	st.ServeCachedStreamOrRange(getRec, getReq, providers.StreamRequest{
+		CacheKey:    streamKey,
+		UpstreamURL: up.URL + "/stream-chunked.tar.gz",
+		TTL:         30 * 24 * time.Hour,
+		Immutable:   true,
+	})
+	if getRec.Code != http.StatusOK {
+		t.Fatalf("chunked stream GET status = %d", getRec.Code)
+	}
+	streamDataPath, streamMeta, fresh, _ := st.ReadFreshOrStale(streamKey)
+	if !fresh || streamMeta.ETag != streamETag {
+		t.Fatalf("expected persisted stream ETag %q, got fresh=%v meta=%+v", streamETag, fresh, streamMeta)
+	}
+	nearExp := streamMeta
+	nearExp.CachedAt = time.Now().Add(-29*24*time.Hour - 12*time.Hour).Unix()
+	nearExp.TTLSeconds = int64(30 * 24 * time.Hour / time.Second)
+	if err := st.UpdateCachedMeta(streamDataPath, nearExp); err != nil {
+		t.Fatal(err)
+	}
+	renewReq := httptest.NewRequest(http.MethodGet, "/archive/chunked.tar.gz", nil).WithContext(
+		WithPrewarmOptions(context.Background(), PrewarmReqOpts{Lead: 24 * time.Hour}),
+	)
+	renewRec := httptest.NewRecorder()
+	st.ServeCachedStreamOrRange(renewRec, renewReq, providers.StreamRequest{
+		CacheKey:    streamKey,
+		UpstreamURL: up.URL + "/stream-chunked.tar.gz",
+		TTL:         30 * 24 * time.Hour,
+		Immutable:   true,
+	})
+	if renewRec.Header().Get("X-Prewarm-Action") != "RENEWED" || streamHEADs.Load() != 1 || streamGETs.Load() != 1 {
+		t.Fatalf("expected 0-byte HEAD ETag renewal without re-GET; action=%q HEAD=%d GET=%d",
+			renewRec.Header().Get("X-Prewarm-Action"), streamHEADs.Load(), streamGETs.Load())
+	}
+
+	// 3. Buffered 304 Not Modified syncs updated route TTLSeconds and Immutable flag.
+	bufKey := filepath.Join("meta", "mutable.json")
+	if err := st.CommitBytes(bufKey, []byte(`{"ok":true}`), providers.EntryMeta{
+		ContentType:  "application/json",
+		ETag:         bufETag,
+		UpstreamETag: bufETag,
+		Tier:         "hot",
+		CachedAt:     time.Now().Add(-10 * time.Minute).Unix(),
+		TTLSeconds:   60,
+		Immutable:    false,
+		Size:         int64(len(`{"ok":true}`)),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_, _, fetchStatus, ferr := st.FetchAndCacheBuffered(context.Background(), providers.BufferedRequest{
+		CacheKey:    bufKey,
+		UpstreamURL: up.URL + "/mutable.json",
+		TTL:         600 * time.Second,
+		Immutable:   true,
+	})
+	if ferr != nil || fetchStatus != http.StatusNotModified || buf304Hits.Load() != 1 {
+		t.Fatalf("expected 304 Not Modified renewal, status=%d hits=%d err=%v", fetchStatus, buf304Hits.Load(), ferr)
+	}
+	_, bufMeta, bufFresh, _ := st.ReadFreshOrStale(bufKey)
+	if !bufFresh || bufMeta.TTLSeconds != 600 || !bufMeta.Immutable {
+		t.Fatalf("expected buffered 304 to sync TTL=600 & immutable=true, got fresh=%v meta=%+v", bufFresh, bufMeta)
 	}
 }

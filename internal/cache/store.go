@@ -996,6 +996,27 @@ func (s *Store) ScheduleRecountAndEvict() {
 	}()
 }
 
+func (s *Store) UpdateCachedMeta(dataPath string, meta providers.EntryMeta) error {
+	dataMod := time.Now()
+	if info, err := os.Stat(dataPath); err == nil {
+		dataMod = info.ModTime()
+	}
+	metaBytes, err := json.Marshal(meta)
+	if err != nil {
+		return err
+	}
+	tmpMeta := dataPath + ".meta.json.tmp"
+	if err := os.WriteFile(tmpMeta, metaBytes, 0o640); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpMeta, dataPath+".meta.json"); err != nil {
+		_ = os.Remove(tmpMeta)
+		return err
+	}
+	s.UpsertIndexForDataPath(dataPath, meta, dataMod)
+	return nil
+}
+
 func (s *Store) RenewCachedMetaTimestamp(dataPath string, meta providers.EntryMeta) error {
 	now := time.Now()
 	meta.CachedAt = now.Unix()
@@ -1143,12 +1164,25 @@ func (s *Store) evaluatePrewarmFreshItem(
 	upstreamURL string,
 	fullRepo string,
 	extraHeaders map[string]string,
+	expectedTTL time.Duration,
+	expectedImmutable bool,
 ) prewarmFreshAction {
-	if opts.ForceRefresh && !meta.Immutable {
+	if opts.ForceRefresh && !expectedImmutable {
 		return prewarmActionRefetch
 	}
-	ttlDur := time.Duration(meta.TTLSeconds) * time.Second
+	targetTTLSec := meta.TTLSeconds
+	if sec := int64(expectedTTL.Seconds()); sec > 0 {
+		targetTTLSec = sec
+	}
+	ttlDur := time.Duration(targetTTLSec) * time.Second
 	if ttlDur <= 0 {
+		if meta.TTLSeconds != targetTTLSec || meta.Immutable != expectedImmutable {
+			meta.TTLSeconds = targetTTLSec
+			meta.Immutable = expectedImmutable
+			if s.UpdateCachedMeta(dataPath, meta) == nil {
+				return prewarmActionRenewed
+			}
+		}
 		return prewarmActionKeepFresh
 	}
 	age := time.Since(time.Unix(meta.CachedAt, 0))
@@ -1162,12 +1196,21 @@ func (s *Store) evaluatePrewarmFreshItem(
 		effectiveLead = half
 	}
 	if remaining > effectiveLead {
+		if meta.TTLSeconds != targetTTLSec || meta.Immutable != expectedImmutable {
+			meta.TTLSeconds = targetTTLSec
+			meta.Immutable = expectedImmutable
+			if s.UpdateCachedMeta(dataPath, meta) == nil {
+				return prewarmActionRenewed
+			}
+		}
 		return prewarmActionKeepFresh
 	}
 
-	if meta.Immutable && meta.Size > 0 {
+	if expectedImmutable && meta.Immutable && meta.Size > 0 {
 		unchanged, mismatch, err := s.verifyImmutableUpstreamUnchanged(ctx, upstreamURL, fullRepo, extraHeaders, meta)
 		if unchanged {
+			meta.TTLSeconds = targetTTLSec
+			meta.Immutable = expectedImmutable
 			if s.RenewCachedMetaTimestamp(dataPath, meta) == nil {
 				return prewarmActionRenewed
 			}
@@ -1227,6 +1270,10 @@ func (s *Store) FetchAndCacheBuffered(ctx context.Context, req providers.Buffere
 		fetchStatus = resp.StatusCode
 		if resp.StatusCode == http.StatusNotModified && hasCached {
 			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+			if ttlSec := int64(req.TTL.Seconds()); ttlSec > 0 {
+				existingMeta.TTLSeconds = ttlSec
+			}
+			existingMeta.Immutable = req.Immutable
 			_ = s.RenewCachedMetaTimestamp(existingPath, existingMeta)
 			return nil
 		}
@@ -1327,7 +1374,7 @@ func (s *Store) ServeCachedBuffered(w http.ResponseWriter, r *http.Request, req 
 	pwOpts, isPrewarm := PrewarmOptionsFromContext(r.Context())
 	if isPrewarm {
 		if fresh {
-			switch s.evaluatePrewarmFreshItem(r.Context(), pwOpts, dataPath, meta, req.UpstreamURL, req.FullRepo, req.ExtraHeaders) {
+			switch s.evaluatePrewarmFreshItem(r.Context(), pwOpts, dataPath, meta, req.UpstreamURL, req.FullRepo, req.ExtraHeaders, req.TTL, req.Immutable) {
 			case prewarmActionKeepFresh:
 				w.Header().Set("X-Prewarm-Action", "FRESH")
 				s.SetCacheStatusHeaders(w.Header(), "HIT")
@@ -1494,7 +1541,7 @@ func (s *Store) ServeCachedStreamOrRange(w http.ResponseWriter, r *http.Request,
 	pwOpts, isPrewarm := PrewarmOptionsFromContext(r.Context())
 	if isPrewarm {
 		if fresh {
-			switch s.evaluatePrewarmFreshItem(r.Context(), pwOpts, dataPath, meta, req.UpstreamURL, req.FullRepo, nil) {
+			switch s.evaluatePrewarmFreshItem(r.Context(), pwOpts, dataPath, meta, req.UpstreamURL, req.FullRepo, nil, req.TTL, req.Immutable) {
 			case prewarmActionKeepFresh:
 				w.Header().Set("X-Prewarm-Action", "FRESH")
 				s.SetCacheStatusHeaders(w.Header(), "HIT")
@@ -1659,6 +1706,7 @@ func (s *Store) ServeCachedStreamOrRange(w http.ResponseWriter, r *http.Request,
 				newMeta := providers.EntryMeta{
 					ContentType:         resp.Header.Get("Content-Type"),
 					DockerContentDigest: resp.Header.Get("Docker-Content-Digest"),
+					ETag:                strings.TrimSpace(resp.Header.Get("ETag")),
 					Tier:                s.ClassifyCacheTierForConfig(s.CurrentConfig(), req.CacheKey, written, req.TierOverride),
 					CachedAt:            time.Now().Unix(),
 					TTLSeconds:          int64(req.TTL.Seconds()),
@@ -1837,6 +1885,7 @@ func (s *Store) triggerBackgroundStreamWarm(requestCtx context.Context, dataPath
 		newMeta := providers.EntryMeta{
 			ContentType:         resp.Header.Get("Content-Type"),
 			DockerContentDigest: resp.Header.Get("Docker-Content-Digest"),
+			ETag:                strings.TrimSpace(resp.Header.Get("ETag")),
 			Tier:                s.ClassifyCacheTierForConfig(s.CurrentConfig(), req.CacheKey, written, req.TierOverride),
 			CachedAt:            time.Now().Unix(),
 			TTLSeconds:          int64(req.TTL.Seconds()),
