@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"io"
 	"log"
 	"net"
@@ -36,6 +37,7 @@ const (
 	DefaultMinFreeBytes       int64 = 6 * 1024 * 1024 * 1024
 	MaxStreamCacheFileBytes   int64 = 800 * 1024 * 1024
 	MaxInFlightTmpBytes       int64 = 1280 * 1024 * 1024
+	UnknownStreamReserveBytes int64 = 64 * 1024 * 1024
 	MaxSmallBufferedBytes     int64 = 32 * 1024 * 1024
 	HeavySizeThresholdBytes   int64 = 32 * 1024 * 1024
 	LowDiskEvictHysteresis    int64 = 512 * 1024 * 1024
@@ -139,6 +141,8 @@ type Store struct {
 	index       map[string]indexedCacheEntry
 	indexSeeded atomic.Bool
 	metaDiskOps atomic.Int64
+
+	pathLocks [256]sync.RWMutex
 
 	bgCtx    context.Context
 	bgCancel context.CancelFunc
@@ -850,8 +854,58 @@ func (s *Store) pruneExpiredCaches(now time.Time) {
 	}
 }
 
+func (s *Store) pathLockFor(dataPath string) *sync.RWMutex {
+	h := fnv.New64a()
+	_, _ = h.Write([]byte(filepath.Clean(dataPath)))
+	return &s.pathLocks[h.Sum64()%uint64(len(s.pathLocks))]
+}
+
+func (s *Store) lockPathRead(dataPath string) func() {
+	lk := s.pathLockFor(dataPath)
+	lk.RLock()
+	return lk.RUnlock
+}
+
+func (s *Store) lockPathWrite(dataPath string) func() {
+	lk := s.pathLockFor(dataPath)
+	lk.Lock()
+	return lk.Unlock
+}
+
+func writeMetaTempFile(dataPath string, metaBytes []byte) (string, error) {
+	tmp, err := os.CreateTemp(filepath.Dir(dataPath), ".meta-*.tmp")
+	if err != nil {
+		return "", err
+	}
+	tmpPath := tmp.Name()
+	if _, err := tmp.Write(metaBytes); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		return "", err
+	}
+	if err := tmp.Chmod(0o640); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		return "", err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return "", err
+	}
+	return tmpPath, nil
+}
+
+func metaMatchesExpected(disk, expected providers.EntryMeta) bool {
+	return disk.CachedAt == expected.CachedAt &&
+		disk.ETag == expected.ETag &&
+		disk.Size == expected.Size &&
+		disk.Immutable == expected.Immutable
+}
+
 func (s *Store) ReadFreshOrStale(relKey string) (dataPath string, meta providers.EntryMeta, fresh, stale bool) {
 	dataPath = filepath.Join(s.cacheDir, relKey)
+	unlock := s.lockPathRead(dataPath)
+	defer unlock()
 	info, err := os.Stat(dataPath)
 	if err != nil || !info.Mode().IsRegular() {
 		s.DeleteIndexForDataPath(dataPath)
@@ -895,7 +949,10 @@ func (s *Store) HasFreeDiskFor(needBytes int64) bool {
 	if needBytes < 0 {
 		needBytes = 0
 	}
-	return avail-needBytes >= s.opts.MinFreeBytes
+	s.mu.Lock()
+	inFlight := s.inFlightTmpBytes
+	s.mu.Unlock()
+	return avail-inFlight-needBytes >= s.opts.MinFreeBytes
 }
 
 func (s *Store) DoSingleFlight(key string, fn func() error) error {
@@ -924,17 +981,24 @@ func (s *Store) CommitCacheFile(dataPath, tmpPath string, meta providers.EntryMe
 	if err != nil {
 		return err
 	}
-	if err := os.WriteFile(dataPath+".meta.json.tmp", metaBytes, 0o640); err != nil {
+	metaTmp, err := writeMetaTempFile(dataPath, metaBytes)
+	if err != nil {
 		return err
 	}
+	unlock := s.lockPathWrite(dataPath)
 	if err := os.Rename(tmpPath, dataPath); err != nil {
-		_ = os.Remove(dataPath + ".meta.json.tmp")
+		unlock()
+		_ = os.Remove(metaTmp)
 		return err
 	}
-	if err := os.Rename(dataPath+".meta.json.tmp", dataPath+".meta.json"); err != nil {
+	if err := os.Rename(metaTmp, dataPath+".meta.json"); err != nil {
+		s.DeleteIndexForDataPath(dataPath)
+		unlock()
+		_ = os.Remove(metaTmp)
 		return err
 	}
 	s.UpsertIndexForDataPath(dataPath, meta, time.Now())
+	unlock()
 	s.ScheduleRecountAndEvict()
 	return nil
 }
@@ -996,45 +1060,67 @@ func (s *Store) ScheduleRecountAndEvict() {
 	}()
 }
 
-func (s *Store) UpdateCachedMeta(dataPath string, meta providers.EntryMeta) error {
-	dataMod := time.Now()
-	if info, err := os.Stat(dataPath); err == nil {
-		dataMod = info.ModTime()
+func (s *Store) writeMetaIfMatch(dataPath string, expected *providers.EntryMeta, meta providers.EntryMeta, touchData bool) (bool, error) {
+	metaPath := dataPath + ".meta.json"
+	now := time.Now()
+	if touchData {
+		meta.CachedAt = now.Unix()
 	}
 	metaBytes, err := json.Marshal(meta)
 	if err != nil {
-		return err
+		return false, err
 	}
-	tmpMeta := dataPath + ".meta.json.tmp"
-	if err := os.WriteFile(tmpMeta, metaBytes, 0o640); err != nil {
-		return err
+	tmpMeta, err := writeMetaTempFile(dataPath, metaBytes)
+	if err != nil {
+		return false, err
 	}
-	if err := os.Rename(tmpMeta, dataPath+".meta.json"); err != nil {
+	unlock := s.lockPathWrite(dataPath)
+	defer unlock()
+	if expected != nil {
+		raw, rerr := os.ReadFile(metaPath)
+		if rerr != nil {
+			_ = os.Remove(tmpMeta)
+			return false, rerr
+		}
+		var diskMeta providers.EntryMeta
+		if uerr := json.Unmarshal(raw, &diskMeta); uerr != nil || !metaMatchesExpected(diskMeta, *expected) {
+			_ = os.Remove(tmpMeta)
+			return false, nil
+		}
+	}
+	dataMod := now
+	if !touchData {
+		if info, serr := os.Stat(dataPath); serr == nil {
+			dataMod = info.ModTime()
+		}
+	}
+	if err := os.Rename(tmpMeta, metaPath); err != nil {
 		_ = os.Remove(tmpMeta)
-		return err
+		return false, err
+	}
+	if touchData {
+		_ = os.Chtimes(dataPath, now, now)
 	}
 	s.UpsertIndexForDataPath(dataPath, meta, dataMod)
-	return nil
+	return true, nil
+}
+
+func (s *Store) UpdateCachedMeta(dataPath string, meta providers.EntryMeta) error {
+	_, err := s.writeMetaIfMatch(dataPath, nil, meta, false)
+	return err
+}
+
+func (s *Store) UpdateCachedMetaIfMatch(dataPath string, expected, updated providers.EntryMeta) (bool, error) {
+	return s.writeMetaIfMatch(dataPath, &expected, updated, false)
 }
 
 func (s *Store) RenewCachedMetaTimestamp(dataPath string, meta providers.EntryMeta) error {
-	now := time.Now()
-	meta.CachedAt = now.Unix()
-	metaBytes, err := json.Marshal(meta)
-	if err != nil {
-		return err
-	}
-	tmpMeta := dataPath + ".meta.json.tmp"
-	if err := os.WriteFile(tmpMeta, metaBytes, 0o640); err != nil {
-		return err
-	}
-	if err := os.Rename(tmpMeta, dataPath+".meta.json"); err != nil {
-		_ = os.Remove(tmpMeta)
-		return err
-	}
-	_ = os.Chtimes(dataPath, now, now)
-	s.UpsertIndexForDataPath(dataPath, meta, now)
-	return nil
+	_, err := s.writeMetaIfMatch(dataPath, nil, meta, true)
+	return err
+}
+
+func (s *Store) RenewCachedMetaTimestampIfMatch(dataPath string, expected, updated providers.EntryMeta) (bool, error) {
+	return s.writeMetaIfMatch(dataPath, &expected, updated, true)
 }
 
 func parseContentRangeTotal(val string) int64 {
@@ -1177,9 +1263,10 @@ func (s *Store) evaluatePrewarmFreshItem(
 	ttlDur := time.Duration(targetTTLSec) * time.Second
 	if ttlDur <= 0 {
 		if meta.TTLSeconds != targetTTLSec || meta.Immutable != expectedImmutable {
-			meta.TTLSeconds = targetTTLSec
-			meta.Immutable = expectedImmutable
-			if s.UpdateCachedMeta(dataPath, meta) == nil {
+			updated := meta
+			updated.TTLSeconds = targetTTLSec
+			updated.Immutable = expectedImmutable
+			if ok, err := s.UpdateCachedMetaIfMatch(dataPath, meta, updated); err == nil && ok {
 				return prewarmActionRenewed
 			}
 		}
@@ -1197,9 +1284,10 @@ func (s *Store) evaluatePrewarmFreshItem(
 	}
 	if remaining > effectiveLead {
 		if meta.TTLSeconds != targetTTLSec || meta.Immutable != expectedImmutable {
-			meta.TTLSeconds = targetTTLSec
-			meta.Immutable = expectedImmutable
-			if s.UpdateCachedMeta(dataPath, meta) == nil {
+			updated := meta
+			updated.TTLSeconds = targetTTLSec
+			updated.Immutable = expectedImmutable
+			if ok, err := s.UpdateCachedMetaIfMatch(dataPath, meta, updated); err == nil && ok {
 				return prewarmActionRenewed
 			}
 		}
@@ -1209,9 +1297,10 @@ func (s *Store) evaluatePrewarmFreshItem(
 	if expectedImmutable && meta.Immutable && meta.Size > 0 {
 		unchanged, mismatch, err := s.verifyImmutableUpstreamUnchanged(ctx, upstreamURL, fullRepo, extraHeaders, meta)
 		if unchanged {
-			meta.TTLSeconds = targetTTLSec
-			meta.Immutable = expectedImmutable
-			if s.RenewCachedMetaTimestamp(dataPath, meta) == nil {
+			updated := meta
+			updated.TTLSeconds = targetTTLSec
+			updated.Immutable = expectedImmutable
+			if ok, rerr := s.RenewCachedMetaTimestampIfMatch(dataPath, meta, updated); rerr == nil && ok {
 				return prewarmActionRenewed
 			}
 		}
@@ -1297,6 +1386,11 @@ func (s *Store) FetchAndCacheBuffered(ctx context.Context, req providers.Buffere
 		sumHex := hex.EncodeToString(sum[:])
 		if req.ExpectedSHA != "" && sumHex != req.ExpectedSHA {
 			return errors.New("digest mismatch")
+		}
+		if req.ValidateBody != nil {
+			if verr := req.ValidateBody(body); verr != nil {
+				return verr
+			}
 		}
 		upstreamETag := strings.TrimSpace(resp.Header.Get("ETag"))
 		etag := upstreamETag
@@ -1458,6 +1552,11 @@ func (s *Store) ServeCachedBuffered(w http.ResponseWriter, r *http.Request, req 
 		providers.WriteJSONError(w, http.StatusNotFound, "upstream_not_found", "upstream asset not found")
 		return
 	}
+	var vErr *providers.PayloadValidationError
+	if errors.As(err, &vErr) {
+		providers.WriteJSONError(w, http.StatusBadGateway, vErr.Code, vErr.Message)
+		return
+	}
 	providers.WriteJSONError(w, http.StatusBadGateway, "upstream_failed", err.Error())
 }
 
@@ -1471,28 +1570,45 @@ func (s *Store) PreReserveStreamWarm(cacheKey string) bool {
 	return true
 }
 
+func (s *Store) currentFreeDiskBytes() (int64, bool) {
+	if s.opts.MinFreeBytes <= 0 {
+		return 0, false
+	}
+	avail, err := s.freeBytesFn(s.cacheDir)
+	if err != nil {
+		return 0, false
+	}
+	return avail, true
+}
+
+func initialStreamReserve(contentLen int64) int64 {
+	if contentLen < 0 {
+		return UnknownStreamReserveBytes
+	}
+	return contentLen
+}
+
 func (s *Store) UpgradeReservedStreamWrite(cacheKey string, contentLen int64) (claimed bool, reserve int64, bypassReason string) {
 	if contentLen > MaxStreamCacheFileBytes {
 		return false, 0, "BYPASS-LARGE"
 	}
-	if !s.HasFreeDiskFor(contentLen) {
-		return false, 0, "BYPASS-LOW-DISK"
-	}
-	reserve = contentLen
-	if reserve < 0 {
-		reserve = 0
-	}
+	reserve = initialStreamReserve(contentLen)
+	avail, checkDisk := s.currentFreeDiskBytes()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	prev, active := s.inFlightWrites[cacheKey]
 	if !active {
 		return false, 0, "BYPASS-UNRESERVED"
 	}
-	if s.inFlightTmpBytes-prev+reserve > MaxInFlightTmpBytes {
+	nextTotal := s.inFlightTmpBytes - prev + reserve
+	if nextTotal > MaxInFlightTmpBytes {
 		return false, 0, "BYPASS-TMP-CAP"
 	}
+	if checkDisk && avail-nextTotal < s.opts.MinFreeBytes {
+		return false, 0, "BYPASS-LOW-DISK"
+	}
 	s.inFlightWrites[cacheKey] = reserve
-	s.inFlightTmpBytes = s.inFlightTmpBytes - prev + reserve
+	s.inFlightTmpBytes = nextTotal
 	return true, reserve, ""
 }
 
@@ -1500,35 +1616,61 @@ func (s *Store) ClaimStreamWrite(cacheKey string, contentLen int64) (claimed boo
 	if contentLen > MaxStreamCacheFileBytes {
 		return false, 0, "BYPASS-LARGE"
 	}
-	if !s.HasFreeDiskFor(contentLen) {
-		return false, 0, "BYPASS-LOW-DISK"
-	}
-	reserve = contentLen
-	if reserve < 0 {
-		reserve = 0
-	}
+	reserve = initialStreamReserve(contentLen)
+	avail, checkDisk := s.currentFreeDiskBytes()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if _, active := s.inFlightWrites[cacheKey]; active {
 		return false, 0, "BYPASS-CONCURRENT"
 	}
-	if s.inFlightTmpBytes+reserve > MaxInFlightTmpBytes {
+	nextTotal := s.inFlightTmpBytes + reserve
+	if nextTotal > MaxInFlightTmpBytes {
 		return false, 0, "BYPASS-TMP-CAP"
 	}
+	if checkDisk && avail-nextTotal < s.opts.MinFreeBytes {
+		return false, 0, "BYPASS-LOW-DISK"
+	}
 	s.inFlightWrites[cacheKey] = reserve
-	s.inFlightTmpBytes += reserve
+	s.inFlightTmpBytes = nextTotal
 	return true, reserve, ""
+}
+
+func (s *Store) ExtendStreamWrite(cacheKey string, neededTotal int64) (ok bool, newReserve int64) {
+	if neededTotal > MaxStreamCacheFileBytes {
+		return false, 0
+	}
+	step := UnknownStreamReserveBytes
+	target := ((neededTotal + step - 1) / step) * step
+	if target > MaxStreamCacheFileBytes {
+		target = MaxStreamCacheFileBytes
+	}
+	avail, checkDisk := s.currentFreeDiskBytes()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	cur, active := s.inFlightWrites[cacheKey]
+	if !active {
+		return false, 0
+	}
+	if target <= cur {
+		return true, cur
+	}
+	nextTotal := s.inFlightTmpBytes - cur + target
+	if nextTotal > MaxInFlightTmpBytes {
+		return false, cur
+	}
+	if checkDisk && avail-nextTotal < s.opts.MinFreeBytes {
+		return false, cur
+	}
+	s.inFlightWrites[cacheKey] = target
+	s.inFlightTmpBytes = nextTotal
+	return true, target
 }
 
 func (s *Store) ReleaseStreamWrite(cacheKey string, reserve int64) {
 	s.mu.Lock()
 	if recorded, ok := s.inFlightWrites[cacheKey]; ok {
 		delete(s.inFlightWrites, cacheKey)
-		if reserve > recorded {
-			s.inFlightTmpBytes -= reserve
-		} else {
-			s.inFlightTmpBytes -= recorded
-		}
+		s.inFlightTmpBytes -= recorded
 		if s.inFlightTmpBytes < 0 {
 			s.inFlightTmpBytes = 0
 		}
@@ -1681,10 +1823,21 @@ func (s *Store) ServeCachedStreamOrRange(w http.ResponseWriter, r *http.Request,
 					_ = tmp.Close()
 					_ = os.Remove(tmpPath)
 					tmp = nil
-				} else if _, ferr := tmp.Write(chunk); ferr != nil {
-					_ = tmp.Close()
-					_ = os.Remove(tmpPath)
-					tmp = nil
+				} else if written+int64(n) > reserved {
+					if ok, newRes := s.ExtendStreamWrite(req.CacheKey, written+int64(n)); ok {
+						reserved = newRes
+					} else {
+						_ = tmp.Close()
+						_ = os.Remove(tmpPath)
+						tmp = nil
+					}
+				}
+				if tmp != nil {
+					if _, ferr := tmp.Write(chunk); ferr != nil {
+						_ = tmp.Close()
+						_ = os.Remove(tmpPath)
+						tmp = nil
+					}
 				}
 			}
 			if req.ExpectedSHA != "" {
@@ -1856,6 +2009,13 @@ func (s *Store) triggerBackgroundStreamWarm(requestCtx context.Context, dataPath
 				touchIdle()
 				if written+int64(n) > MaxStreamCacheFileBytes {
 					return
+				}
+				if written+int64(n) > reserved {
+					ok, newRes := s.ExtendStreamWrite(req.CacheKey, written+int64(n))
+					if !ok {
+						return
+					}
+					reserved = newRes
 				}
 				chunk := buf[:n]
 				if _, ferr := tmp.Write(chunk); ferr != nil {

@@ -116,11 +116,25 @@ func ServeChannelsRoute(st *cache.Store, w http.ResponseWriter, r *http.Request,
 	upstreamURL := strings.TrimRight(spec.UpstreamBase, "/") + "/" + cleanRel
 	cacheKey := filepath.Join(cachePrefix, filepath.FromSlash(cleanRel))
 
+	var validateBody func([]byte) error
+	if expectedSchema := strings.TrimSpace(spec.ExpectedSchema); expectedSchema != "" {
+		validateBody = func(raw []byte) error {
+			if !validateExpectedChannelSchema(raw, expectedSchema) {
+				return &providers.PayloadValidationError{
+					Code:    "invalid_channel_schema",
+					Message: "channel manifest schema mismatch",
+				}
+			}
+			return nil
+		}
+	}
+
 	st.ServeCachedBuffered(w, r, providers.BufferedRequest{
 		CacheKey:     cacheKey,
 		UpstreamURL:  upstreamURL,
 		TTL:          time.Duration(ttlSec) * time.Second,
 		Immutable:    immutable,
 		TierOverride: "hot",
+		ValidateBody: validateBody,
 	})
 }
