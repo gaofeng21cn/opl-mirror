@@ -57,6 +57,36 @@ func parseLooseSemver(raw string) parsedSemver {
 	}
 }
 
+func isAllASCIIDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func compareNumericTokenStrings(a, b string) int {
+	a = strings.TrimLeft(a, "0")
+	b = strings.TrimLeft(b, "0")
+	if len(a) != len(b) {
+		if len(a) > len(b) {
+			return 1
+		}
+		return -1
+	}
+	if a == b {
+		return 0
+	}
+	if a > b {
+		return 1
+	}
+	return -1
+}
+
 func comparePrereleaseTokens(a, b string) int {
 	if a == b {
 		return 0
@@ -70,16 +100,18 @@ func comparePrereleaseTokens(a, b string) int {
 	ap := strings.FieldsFunc(a, func(r rune) bool { return r == '.' || r == '-' })
 	bp := strings.FieldsFunc(b, func(r rune) bool { return r == '.' || r == '-' })
 	for i := 0; i < len(ap) && i < len(bp); i++ {
-		ai, aErr := strconv.Atoi(ap[i])
-		bi, bErr := strconv.Atoi(bp[i])
+		aNum := isAllASCIIDigits(ap[i])
+		bNum := isAllASCIIDigits(bp[i])
 		switch {
-		case aErr == nil && bErr == nil:
-			if ai != bi {
-				if ai > bi {
-					return 1
-				}
-				return -1
+		case aNum && bNum:
+			if cmp := compareNumericTokenStrings(ap[i], bp[i]); cmp != 0 {
+				return cmp
 			}
+		case aNum && !bNum:
+			// SemVer 2.0.0 §11.4.3: numeric identifiers always have lower precedence than non-numeric.
+			return -1
+		case !aNum && bNum:
+			return 1
 		case ap[i] != bp[i]:
 			if ap[i] > bp[i] {
 				return 1

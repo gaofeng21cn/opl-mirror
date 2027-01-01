@@ -226,9 +226,16 @@ func (c *Coordinator) EnqueueAsync(source string) (queued bool, active bool, run
 		src := c.queuedSource
 		c.queued = false
 		c.debounceTimer = nil
+		if c.active {
+			c.rerunPending = true
+			c.rerunSource = src
+			c.mu.Unlock()
+			return
+		}
+		c.active = true
 		c.mu.Unlock()
 
-		_ = c.triggerSyncOrQueue(src, true)
+		_ = c.drainActiveCycles(src, true)
 	})
 	return true, false, c.runsTotal
 }

@@ -22,6 +22,15 @@ type EntryMeta struct {
 	ExpireImmutable     bool   `json:"expire_immutable,omitempty"`
 }
 
+type PayloadValidationError struct {
+	Code    string
+	Message string
+}
+
+func (e *PayloadValidationError) Error() string {
+	return e.Message
+}
+
 type BufferedRequest struct {
 	CacheKey     string
 	UpstreamURL  string
@@ -33,6 +42,7 @@ type BufferedRequest struct {
 	TierOverride string
 	ReplaceFrom  string
 	ReplaceTo    string
+	ValidateBody func([]byte) error
 }
 
 type StreamRequest struct {

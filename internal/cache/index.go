@@ -105,7 +105,7 @@ func (s *Store) sweepOrphanTempFiles() {
 			return nil
 		}
 		name := d.Name()
-		if strings.HasPrefix(name, ".tmp-") || strings.HasSuffix(name, ".meta.json.tmp") {
+		if strings.HasPrefix(name, ".tmp-") || strings.HasPrefix(name, ".meta-") || strings.Contains(name, ".meta.json.tmp") {
 			_ = os.Remove(p)
 		}
 		return nil
@@ -113,9 +113,11 @@ func (s *Store) sweepOrphanTempFiles() {
 }
 
 func (s *Store) RemoveCacheItem(item DiskItem) {
+	unlock := s.lockPathWrite(item.Path)
 	s.DeleteIndexForDataPath(item.Path)
 	_ = os.Remove(item.Path)
 	_ = os.Remove(item.Path + ".meta.json")
+	unlock()
 	dir := filepath.Dir(item.Path)
 	for dir != s.cacheDir && strings.HasPrefix(dir, s.cacheDir+string(filepath.Separator)) {
 		if err := os.Remove(dir); err != nil {
